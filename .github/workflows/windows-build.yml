@@ -28,7 +28,7 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.release.tag_name || github.sha }}
           fetch-depth: 0
@@ -39,7 +39,7 @@ jobs:
           git diff --quiet "$env:TAG" HEAD -- app.py vault_core.py requirements.txt assets/logo_256.png assets/logo_64.png assets/logo_white_32.png assets/logo_faded_48.png
           if ($LASTEXITCODE -ne 0) { throw "The app code differs from $env:TAG; publish a new release instead." }
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -78,7 +78,7 @@ jobs:
           "$hash  $exe" | Out-File -FilePath "$exe.sha256" -Encoding ascii -NoNewline
           "EXE=$exe" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ env.EXE }}
           path: |
