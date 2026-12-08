@@ -81,8 +81,8 @@ class VaultTests(unittest.TestCase):
         v.update(a.id, password="newPW-123!")
         self.assertEqual(Vault.open(self.path, MASTER).get(a.id).password, "newPW-123!")
         self.assertEqual([e.site for e in v.search("gm")], ["Gmail"])
-        v.delete(a.id)
-        self.assertEqual(len(Vault.open(self.path, MASTER).entries), 1)
+        v.delete(a.id)  # moves it to the trash
+        self.assertEqual(len(Vault.open(self.path, MASTER).active()), 1)
 
     def test_change_master_password(self):
         v = Vault.create(self.path, MASTER)
@@ -408,6 +408,163 @@ class TotpTests(unittest.TestCase):
         self.assertEqual(seconds_remaining(30, at_time=59), 1)
         self.assertEqual(seconds_remaining(30, at_time=60.5), 30)
         self.assertEqual(seconds_remaining(60, at_time=61), 59)
+
+
+class ItemTypeTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.dir.name, "vault.json")
+        self.v = Vault.create(self.path, MASTER)
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def test_card_saved_encrypted_with_brand(self):
+        e = self.v.add("My Visa", type="card",
+                       card={"cardholder": "Ali Khan", "number": "4111 1111 1111 1111",
+                             "exp_month": "04", "exp_year": "2029", "code": "123"})
+        got = Vault.open(self.path, MASTER).get(e.id)
+        self.assertEqual((got.type, got.card["brand"], got.card["code"]), ("card", "Visa", "123"))
+        with open(self.path, encoding="utf-8") as fh:
+            raw = fh.read()
+        for secret in ("4111", "Ali Khan", "My Visa"):
+            self.assertNotIn(secret, raw)
+
+    def test_identity_and_note(self):
+        i = self.v.add("Me", type="identity", identity={"first_name": "Ali", "email": "a@x.pk"})
+        n = self.v.add("Wi-Fi", type="note", notes="router pw: abc")
+        reopened = Vault.open(self.path, MASTER)
+        self.assertEqual(reopened.get(i.id).identity["first_name"], "Ali")
+        self.assertEqual(reopened.get(i.id).identity["country"], "")
+        self.assertEqual(reopened.get(n.id).notes, "router pw: abc")
+        self.assertEqual([e.site for e in reopened.search("a@x")], ["Me"])
+
+    def test_type_rules(self):
+        with self.assertRaises(VaultError):
+            self.v.add("X", type="spaceship")
+        with self.assertRaises(VaultError):
+            self.v.add("Card", password="nope", type="card")
+        with self.assertRaises(VaultError):
+            self.v.add("Note", type="note", card={"number": "4111"})
+        with self.assertRaises(VaultError):
+            self.v.add("Login without password")
+        with self.assertRaises(VaultError):
+            self.v.add("Card", type="card", card={"pin": "1234"})
+        self.assertEqual(self.v.entries, [])
+
+    def test_only_logins_in_health_report(self):
+        self.v.add("Card", type="card", card={"number": "4111"})
+        self.v.add("A", "u", "password")
+        r = self.v.health_report()
+        self.assertEqual([e.site for e in r["weak"]], ["A"])
+        self.assertEqual(r["total"], 2)
+
+    def test_custom_fields(self):
+        e = self.v.add("Bank", "ali", "Bank-Pass-3$", fields=[
+            {"name": "PIN", "value": "4321", "type": "hidden"},
+            {"name": "Branch", "value": "Lahore", "type": "text"},
+            {"name": "2FA on", "value": "yes", "type": "boolean"}])
+        got = Vault.open(self.path, MASTER).get(e.id).fields
+        self.assertEqual([f["value"] for f in got], ["4321", "Lahore", "true"])
+        self.assertEqual([x.site for x in self.v.search("lahore")], ["Bank"])
+        self.assertEqual(self.v.search("4321"), [])  # hidden values are not searched
+        with self.assertRaises(VaultError):
+            self.v.update(e.id, fields=[{"name": "", "value": "x", "type": "text"}])
+        with self.assertRaises(VaultError):
+            self.v.update(e.id, fields=[{"name": "a", "value": "x", "type": "secret"}])
+        self.assertEqual(len(self.v.get(e.id).fields), 3)
+
+    def test_password_history(self):
+        e = self.v.add("Site", "u", "First-Pass-1!")
+        self.v.update(e.id, notes="no password change")
+        self.assertEqual(e.password_history, [])
+        for i in range(2, 9):
+            self.v.update(e.id, password=f"Pass-number-{i}!")
+        hist = Vault.open(self.path, MASTER).get(e.id).password_history
+        self.assertEqual(len(hist), 5)
+        self.assertEqual(hist[0]["password"], "Pass-number-7!")
+        self.assertEqual(hist[-1]["password"], "Pass-number-3!")
+
+
+class FolderAndTrashTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.dir.name, "vault.json")
+        self.v = Vault.create(self.path, MASTER)
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def test_folders(self):
+        self.v.add_folder("Work")
+        self.v.add_folder("  Banking  ")
+        with self.assertRaises(VaultError):
+            self.v.add_folder("work")
+        e = self.v.add("GitHub", "ali", "s3cret!Pass", folder="Work")
+        self.assertEqual(Vault.open(self.path, MASTER).folders, ["Banking", "Work"])
+        self.v.rename_folder("Work", "Job")
+        self.assertEqual(Vault.open(self.path, MASTER).get(e.id).folder, "Job")
+        self.assertEqual([x.site for x in self.v.search("job")], ["GitHub"])
+        self.v.delete_folder("Job")
+        reopened = Vault.open(self.path, MASTER)
+        self.assertEqual((reopened.folders, reopened.get(e.id).folder), (["Banking"], ""))
+
+    def test_new_folder_name_on_item_creates_folder(self):
+        self.v.add("X", "u", "pw-Abc123!", folder="Personal")
+        self.assertEqual(self.v.folders, ["Personal"])
+
+    def test_trash_restore_and_forever(self):
+        a = self.v.add("A", "u", "pw-Abc123!")
+        b = self.v.add("B", "u", "pw-Def456!")
+        self.v.delete(a.id)
+        self.assertEqual([e.site for e in self.v.search("")], ["B"])
+        self.assertEqual([e.site for e in self.v.search("", in_trash=True)], ["A"])
+        self.v.restore(a.id)
+        self.assertEqual(len(Vault.open(self.path, MASTER).active()), 2)
+        self.v.delete(b.id)
+        self.v.delete_forever(b.id)
+        with self.assertRaises(VaultError):
+            Vault.open(self.path, MASTER).get(b.id)
+        self.v.delete(a.id)
+        self.assertEqual(self.v.empty_trash(), 1)
+        self.assertEqual(Vault.open(self.path, MASTER).entries, [])
+
+    def test_old_trash_purged_on_open(self):
+        a = self.v.add("A", "u", "pw-Abc123!")
+        b = self.v.add("B", "u", "pw-Def456!")
+        self.v.delete(a.id)
+        self.v.delete(b.id)
+        a.deleted -= 31 * 86400  # trashed 31 days ago
+        self.v.save()
+        reopened = Vault.open(self.path, MASTER)
+        self.assertEqual([e.site for e in reopened.entries], ["B"])
+
+    def test_trashed_items_not_in_reports_or_backups(self):
+        a = self.v.add("A", "u", "password")
+        self.v.add("B", "u", "Good-Pass-123!")
+        self.v.delete(a.id)
+        self.assertEqual(self.v.health_report()["weak"], [])
+        backup = os.path.join(self.dir.name, "b.spvault")
+        self.v.export_backup(backup, BACKUP_PW)
+        self.assertEqual([e.site for e in read_backup(backup, BACKUP_PW)], ["B"])
+
+    def test_backup_keeps_types_folders_fields_history(self):
+        e = self.v.add("GitHub", "ali", "Old-Pass-1!", folder="Work",
+                       fields=[{"name": "PIN", "value": "11", "type": "hidden"}])
+        self.v.update(e.id, password="New-Pass-2!")
+        self.v.add("Visa", type="card", card={"number": "4111111111111111"}, folder="Money")
+        backup = os.path.join(self.dir.name, "b.spvault")
+        self.v.export_backup(backup, BACKUP_PW)
+        other = Vault.create(os.path.join(self.dir.name, "o.json"), "Other-Master-1!")
+        other.add_folder("work")  # same folder, different case: reused
+        self.assertEqual(other.import_entries(read_backup(backup, BACKUP_PW)), (2, 0))
+        reopened = Vault.open(other.path, "Other-Master-1!")
+        self.assertEqual(reopened.folders, ["Money", "work"])
+        gh = next(x for x in reopened.entries if x.site == "GitHub")
+        self.assertEqual((gh.folder, gh.fields[0]["value"], gh.password_history[0]["password"]),
+                         ("work", "11", "Old-Pass-1!"))
+        card = next(x for x in reopened.entries if x.type == "card")
+        self.assertEqual(card.card["brand"], "Visa")
 
 
 class LoginGuardTests(unittest.TestCase):

@@ -358,11 +358,24 @@ def seconds_remaining(period: int = 30, at_time: float | None = None) -> int:
 # Vault
 # --------------------------------------------------------------------------
 
+ITEM_TYPES = ("login", "card", "identity", "note")
+ITEM_TYPE_LABELS = {"login": "Login", "card": "Card", "identity": "Identity",
+                    "note": "Secure note"}
+CARD_FIELDS = ("cardholder", "brand", "number", "exp_month", "exp_year", "code")
+IDENTITY_FIELDS = ("title", "first_name", "middle_name", "last_name", "username",
+                   "company", "email", "phone", "address1", "address2", "city", "state",
+                   "postal_code", "country", "ssn", "passport", "license")
+FIELD_TYPES = ("text", "hidden", "boolean")
+PASSWORD_HISTORY_SIZE = 5     # how many old passwords a login keeps
+TRASH_DAYS = 30               # items in the trash are removed after this
+MAX_FOLDER_NAME = 60
+
+
 @dataclass
 class Entry:
-    site: str
-    username: str
-    password: str
+    site: str                    # the item's name (called "site" for older vaults)
+    username: str = ""
+    password: str = ""
     url: str = ""
     notes: str = ""
     favorite: bool = False
@@ -370,6 +383,137 @@ class Entry:
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
     created: float = field(default_factory=time.time)
     updated: float = field(default_factory=time.time)
+    type: str = "login"          # one of ITEM_TYPES
+    folder: str = ""             # folder name, "" for no folder
+    card: dict = field(default_factory=dict)       # CARD_FIELDS, for type "card"
+    identity: dict = field(default_factory=dict)   # IDENTITY_FIELDS, for type "identity"
+    fields: list = field(default_factory=list)     # [{"name", "value", "type"}]
+    password_history: list = field(default_factory=list)  # [{"password", "changed"}], newest first
+    deleted: float = 0.0         # time it was moved to the trash, 0 if not
+
+    @property
+    def in_trash(self) -> bool:
+        return self.deleted > 0
+
+
+def card_brand(number: str) -> str:
+    """Guess the card network from the number's first digits."""
+    n = "".join(c for c in number if c.isdigit())
+    if n.startswith("4"):
+        return "Visa"
+    if n[:2] in ("34", "37"):
+        return "American Express"
+    if n[:2] in ("51", "52", "53", "54", "55") or (len(n) >= 4 and 2221 <= int(n[:4]) <= 2720):
+        return "Mastercard"
+    if n.startswith("6011") or n.startswith("65"):
+        return "Discover"
+    if n[:4].isdigit() and len(n) >= 4 and 3528 <= int(n[:4]) <= 3589:
+        return "JCB"
+    if n.startswith("62"):
+        return "UnionPay"
+    return ""
+
+
+def _clean_strings(value, keys: tuple, what: str) -> dict:
+    """Check a dict of text fields and return it with exactly `keys`."""
+    if value is None:
+        value = {}
+    if not isinstance(value, dict):
+        raise VaultError(f"{what} details are invalid")
+    unknown = set(value) - set(keys)
+    if unknown:
+        raise VaultError(f"Unknown {what.lower()} field: {sorted(unknown)[0]}")
+    out = {}
+    for k in keys:
+        v = value.get(k, "")
+        if not isinstance(v, str):
+            raise VaultError(f"{what} field {k} must be text")
+        out[k] = v.strip()
+    return out
+
+
+def _clean_fields(value) -> list:
+    """Check custom fields: a list of {name, value, type}."""
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise VaultError("Custom fields are invalid")
+    out = []
+    for f in value:
+        if not isinstance(f, dict) or set(f) - {"name", "value", "type"}:
+            raise VaultError("Custom fields are invalid")
+        name, val, kind = f.get("name", ""), f.get("value", ""), f.get("type", "text")
+        if not all(isinstance(x, str) for x in (name, val, kind)):
+            raise VaultError("Custom fields must be text")
+        if kind not in FIELD_TYPES:
+            raise VaultError(f"Unknown custom field type: {kind}")
+        if not name.strip():
+            raise VaultError("Every custom field needs a name")
+        if kind == "boolean":
+            val = "true" if val.strip().lower() in ("true", "1", "yes") else "false"
+        out.append({"name": name.strip(), "value": val, "type": kind})
+    return out
+
+
+def _clean_history(value) -> list:
+    if not isinstance(value, list):
+        raise VaultError("Password history is invalid")
+    out = []
+    for h in value:
+        if not isinstance(h, dict) or not isinstance(h.get("password"), str) \
+                or not isinstance(h.get("changed"), (int, float)) \
+                or isinstance(h.get("changed"), bool):
+            raise VaultError("Password history is invalid")
+        out.append({"password": h["password"], "changed": float(h["changed"])})
+    return out[:PASSWORD_HISTORY_SIZE]
+
+
+def _clean_folder(name) -> str:
+    if not isinstance(name, str):
+        raise VaultError("Folder name must be text")
+    name = " ".join(name.split())
+    if len(name) > MAX_FOLDER_NAME:
+        raise VaultError(f"Folder names can be at most {MAX_FOLDER_NAME} characters")
+    return name
+
+
+def _check_entry(e: Entry) -> Entry:
+    """Validate and normalise every field of an entry read from a file."""
+    if not all(isinstance(getattr(e, f), str) for f in
+               ("site", "username", "password", "url", "notes", "id", "totp", "type", "folder")):
+        raise TypeError("bad field type")
+    if not isinstance(e.favorite, bool):
+        raise TypeError("bad field type")
+    for f in ("created", "updated", "deleted"):
+        v = getattr(e, f)
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise TypeError("bad field type")
+        setattr(e, f, float(v))
+    if e.type not in ITEM_TYPES:
+        raise VaultError(f"Unknown item type: {e.type}")
+    e.totp = _normalise_totp(e.totp)
+    e.folder = _clean_folder(e.folder)
+    e.card = _clean_strings(e.card, CARD_FIELDS, "Card") if e.type == "card" else {}
+    e.identity = (_clean_strings(e.identity, IDENTITY_FIELDS, "Identity")
+                  if e.type == "identity" else {})
+    e.fields = _clean_fields(e.fields)
+    e.password_history = _clean_history(e.password_history)
+    return e
+
+
+def _entries_from_plaintext(plaintext: bytes) -> tuple[list[Entry], list[str]]:
+    """Decode a vault/backup payload: a list of entries (version 1.0) or
+    {"entries": [...], "folders": [...]} (1.1 and later)."""
+    data = json.loads(plaintext.decode("utf-8"))
+    if isinstance(data, list):
+        items, folders = data, []
+    elif isinstance(data, dict):
+        items, folders = data.get("entries", []), data.get("folders", [])
+    else:
+        raise TypeError("bad vault contents")
+    if not isinstance(items, list) or not isinstance(folders, list):
+        raise TypeError("bad vault contents")
+    return [Entry(**item) for item in items], folders
 
 
 class Vault:
@@ -378,12 +522,17 @@ class Vault:
     AAD = b"ShieldPassVault-v1"  # bound to the ciphertext, authenticated by GCM
 
     def __init__(self, path: str, key: bytes, salt: bytes, kdf_params: dict,
-                 entries: list[Entry]):
+                 entries: list[Entry], folders: list[str] | None = None):
         self.path = path
         self._key: bytes | None = key
         self._salt = salt
         self._kdf = kdf_params
-        self.entries = entries
+        self.entries = entries          # every item, including those in the trash
+        self.folders: list[str] = []
+        for name in list(folders or []) + [e.folder for e in entries]:
+            if name and name not in self.folders:
+                self.folders.append(name)
+        self._sort_folders()
 
     # ---- creating / opening ---------------------------------------------
 
@@ -419,8 +568,15 @@ class Vault:
 
         key = derive_key(master_password, salt, params["n"], params["r"], params["p"])
         plaintext = decrypt(key, nonce, ciphertext, cls.AAD)
-        entries = [Entry(**e) for e in json.loads(plaintext.decode("utf-8"))]
-        return cls(path, key, salt, params, entries)
+        try:
+            entries, folders = _entries_from_plaintext(plaintext)
+            folders = [_clean_folder(f) for f in folders]
+        except (ValueError, TypeError, VaultError) as exc:
+            raise VaultError(f"Vault contents are invalid: {exc}") from exc
+        vault = cls(path, key, salt, params, entries, folders)
+        if vault.purge_trash():
+            vault.save()
+        return vault
 
     # ---- saving ---------------------------------------------------------
 
@@ -428,10 +584,13 @@ class Vault:
         self._require_unlocked()
         self._write(self._key, self._salt)
 
+    def _payload(self, entries: list[Entry]) -> bytes:
+        return json.dumps({"entries": [asdict(e) for e in entries],
+                           "folders": self.folders}).encode("utf-8")
+
     def _write(self, key: bytes, salt: bytes) -> None:
         """Encrypt the entries with the given key and atomically replace the file."""
-        plaintext = json.dumps([asdict(e) for e in self.entries]).encode("utf-8")
-        nonce, ciphertext = encrypt(key, plaintext, self.AAD)
+        nonce, ciphertext = encrypt(key, self._payload(self.entries), self.AAD)
         doc = {
             "version": VAULT_VERSION,
             "kdf_name": "scrypt",
@@ -445,23 +604,201 @@ class Vault:
 
     # ---- entries --------------------------------------------------------
 
-    def add(self, site: str, username: str, password: str, url: str = "",
-            notes: str = "", favorite: bool = False, totp: str = "") -> Entry:
+    def active(self) -> list[Entry]:
+        """Items that are not in the trash."""
+        return [e for e in self.entries if not e.deleted]
+
+    def trash(self) -> list[Entry]:
+        return [e for e in self.entries if e.deleted]
+
+    def add(self, site: str, username: str = "", password: str = "", url: str = "",
+            notes: str = "", favorite: bool = False, totp: str = "", type: str = "login",
+            folder: str = "", card: dict | None = None, identity: dict | None = None,
+            fields: list | None = None) -> Entry:
         self._require_unlocked()
-        if not site.strip():
-            raise VaultError("Site / app name is required")
-        if not password:
-            raise VaultError("Password is required")
-        entry = Entry(site.strip(), username.strip(), password, url.strip(), notes,
-                      bool(favorite), _normalise_totp(totp))
+        if type not in ITEM_TYPES:
+            raise VaultError(f"Unknown item type: {type}")
+        entry = Entry(site="", type=type)
+        self._apply(entry, dict(site=site, username=username, password=password, url=url,
+                                notes=notes, favorite=favorite, totp=totp, folder=folder,
+                                card=card, identity=identity, fields=fields))
         self.entries.append(entry)
         self.save()
         return entry
 
+    EDITABLE = ("site", "username", "password", "url", "notes", "favorite", "totp",
+                "folder", "card", "identity", "fields")
+
+    def update(self, entry_id: str, **changes) -> Entry:
+        self._require_unlocked()
+        entry = self.get(entry_id)
+        old_password = entry.password
+        self._apply(entry, changes)
+        if entry.type == "login" and old_password and entry.password != old_password:
+            entry.password_history.insert(0, {"password": old_password, "changed": time.time()})
+            del entry.password_history[PASSWORD_HISTORY_SIZE:]
+        entry.updated = time.time()
+        self.save()
+        return entry
+
+    def _apply(self, entry: Entry, changes: dict) -> None:
+        """Validate every change first, then apply them all (or none)."""
+        cleaned = {}
+        for k, v in changes.items():
+            if k not in self.EDITABLE:
+                raise VaultError(f"Unknown field: {k}")
+            if k == "favorite":
+                v = bool(v)
+            elif k == "totp":
+                v = _normalise_totp(v)
+            elif k in ("site", "username", "url"):
+                v = v.strip()
+            elif k == "folder":
+                v = _clean_folder(v)
+            elif k == "card":
+                v = _clean_strings(v, CARD_FIELDS, "Card")
+                if not v["brand"]:
+                    v["brand"] = card_brand(v["number"])
+            elif k == "identity":
+                v = _clean_strings(v, IDENTITY_FIELDS, "Identity")
+            elif k == "fields":
+                v = _clean_fields(v)
+            cleaned[k] = v
+        site = cleaned.get("site", entry.site)
+        if not site:
+            raise VaultError("Name is required")
+        if entry.type == "login":
+            if not cleaned.get("password", entry.password):
+                raise VaultError("Password is required")
+        else:
+            # Only logins have these; other types keep their data in card/identity/notes.
+            for k in ("username", "password", "url", "totp"):
+                if cleaned.get(k):
+                    raise VaultError(f"A {ITEM_TYPE_LABELS[entry.type].lower()} has no {k}")
+        if entry.type != "card" and any(cleaned.get("card", {}).values()):
+            raise VaultError("Only cards have card details")
+        if entry.type != "identity" and any(cleaned.get("identity", {}).values()):
+            raise VaultError("Only identities have identity details")
+        for k, v in cleaned.items():
+            if k == "card" and entry.type != "card":
+                v = {}
+            if k == "identity" and entry.type != "identity":
+                v = {}
+            setattr(entry, k, v)
+        if entry.folder:
+            # "work" goes into an existing "Work" folder rather than making a second one.
+            entry.folder = self._find_folder(entry.folder) or entry.folder
+            if entry.folder not in self.folders:
+                self.folders.append(entry.folder)
+                self._sort_folders()
+
+    def get(self, entry_id: str) -> Entry:
+        for e in self.entries:
+            if e.id == entry_id:
+                return e
+        raise VaultError("Entry not found")
+
+    def search(self, query: str, in_trash: bool = False) -> list[Entry]:
+        q = query.strip().lower()
+        pool = self.trash() if in_trash else self.active()
+        items = sorted(pool, key=lambda e: e.site.lower())
+        if not q:
+            return items
+        return [e for e in items if q in search_text(e)]
+
+    # ---- trash ------------------------------------------------------------
+
+    def delete(self, entry_id: str) -> None:
+        """Move an item to the trash. It can be restored for TRASH_DAYS days."""
+        self._require_unlocked()
+        entry = self.get(entry_id)
+        if not entry.deleted:
+            entry.deleted = time.time()
+            self.save()
+
+    def restore(self, entry_id: str) -> None:
+        self._require_unlocked()
+        entry = self.get(entry_id)
+        if entry.deleted:
+            entry.deleted = 0.0
+            self.save()
+
+    def delete_forever(self, entry_id: str) -> None:
+        self._require_unlocked()
+        self.entries.remove(self.get(entry_id))
+        self.save()
+
+    def empty_trash(self) -> int:
+        self._require_unlocked()
+        count = len(self.trash())
+        if count:
+            self.entries = self.active()
+            self.save()
+        return count
+
+    def purge_trash(self, now: float | None = None) -> int:
+        """Forget items that have been in the trash for over TRASH_DAYS days.
+        Returns how many were removed (the caller saves)."""
+        cutoff = (time.time() if now is None else now) - TRASH_DAYS * 86400
+        keep = [e for e in self.entries if not (e.deleted and e.deleted < cutoff)]
+        removed = len(self.entries) - len(keep)
+        self.entries = keep
+        return removed
+
+    # ---- folders ----------------------------------------------------------
+
+    def _sort_folders(self) -> None:
+        self.folders.sort(key=str.lower)
+
+    def _find_folder(self, name: str) -> str | None:
+        return next((f for f in self.folders if f.lower() == name.lower()), None)
+
+    def add_folder(self, name: str) -> str:
+        self._require_unlocked()
+        name = _clean_folder(name)
+        if not name:
+            raise VaultError("Folder name is required")
+        if self._find_folder(name):
+            raise VaultError(f"A folder named '{name}' already exists")
+        self.folders.append(name)
+        self._sort_folders()
+        self.save()
+        return name
+
+    def rename_folder(self, old: str, new: str) -> str:
+        self._require_unlocked()
+        if old not in self.folders:
+            raise VaultError("Folder not found")
+        new = _clean_folder(new)
+        if not new:
+            raise VaultError("Folder name is required")
+        clash = self._find_folder(new)
+        if clash and clash != old:
+            raise VaultError(f"A folder named '{new}' already exists")
+        self.folders[self.folders.index(old)] = new
+        for e in self.entries:
+            if e.folder == old:
+                e.folder = new
+        self._sort_folders()
+        self.save()
+        return new
+
+    def delete_folder(self, name: str) -> None:
+        """Remove a folder. Its items stay, with no folder."""
+        self._require_unlocked()
+        if name not in self.folders:
+            raise VaultError("Folder not found")
+        self.folders.remove(name)
+        for e in self.entries:
+            if e.folder == name:
+                e.folder = ""
+        self.save()
+
     # ---- encrypted backup ----------------------------------------------
 
     def export_backup(self, path: str, password: str) -> None:
-        """Write all entries to an encrypted backup file protected by `password`.
+        """Write all items (not the trash) to an encrypted backup file
+        protected by `password`.
 
         The backup uses its own random salt and key, so it can be moved to
         another computer and imported into any vault.
@@ -472,8 +809,7 @@ class Vault:
         salt = os.urandom(SALT_SIZE)
         params = {"n": SCRYPT_N, "r": SCRYPT_R, "p": SCRYPT_P}
         key = derive_key(password, salt, **params)
-        plaintext = json.dumps([asdict(e) for e in self.entries]).encode("utf-8")
-        nonce, ciphertext = encrypt(key, plaintext, BACKUP_AAD)
+        nonce, ciphertext = encrypt(key, self._payload(self.active()), BACKUP_AAD)
         doc = {
             "type": BACKUP_TYPE,
             "version": VAULT_VERSION,
@@ -487,11 +823,11 @@ class Vault:
         _atomic_write_json(path, doc, indent=2)
 
     def import_entries(self, entries: list[Entry]) -> tuple[int, int]:
-        """Merge entries into the vault. Entries whose site, username,
-        password, URL and notes all match an existing entry are skipped.
+        """Merge entries into the vault. Items identical to one already in the
+        vault (outside the trash) are skipped. Folders they use are created.
         Returns (added, skipped)."""
         self._require_unlocked()
-        seen = {_entry_fingerprint(e) for e in self.entries}
+        seen = {_entry_fingerprint(e) for e in self.active()}
         ids = {e.id for e in self.entries}
         added = skipped = 0
         for entry in entries:
@@ -501,68 +837,31 @@ class Vault:
                 continue
             if entry.id in ids:
                 entry.id = uuid.uuid4().hex
+            entry.deleted = 0.0
+            if entry.folder:
+                entry.folder = self._find_folder(entry.folder) or entry.folder
+                if entry.folder not in self.folders:
+                    self.folders.append(entry.folder)
             self.entries.append(entry)
             seen.add(fp)
             ids.add(entry.id)
             added += 1
         if added:
+            self._sort_folders()
             self.save()
         return added, skipped
-
-    def update(self, entry_id: str, **changes) -> Entry:
-        self._require_unlocked()
-        entry = self.get(entry_id)
-        if "site" in changes and not str(changes["site"]).strip():
-            raise VaultError("Site / app name is required")
-        if "password" in changes and not changes["password"]:
-            raise VaultError("Password is required")
-        allowed = ("site", "username", "password", "url", "notes", "favorite", "totp")
-        cleaned = {}
-        for k, v in changes.items():  # validate everything before changing anything
-            if k not in allowed:
-                raise VaultError(f"Unknown field: {k}")
-            if k == "favorite":
-                v = bool(v)
-            elif k == "totp":
-                v = _normalise_totp(v)
-            elif k in ("site", "username", "url"):
-                v = v.strip()
-            cleaned[k] = v
-        for k, v in cleaned.items():
-            setattr(entry, k, v)
-        entry.updated = time.time()
-        self.save()
-        return entry
-
-    def delete(self, entry_id: str) -> None:
-        self._require_unlocked()
-        self.entries.remove(self.get(entry_id))
-        self.save()
-
-    def get(self, entry_id: str) -> Entry:
-        for e in self.entries:
-            if e.id == entry_id:
-                return e
-        raise VaultError("Entry not found")
-
-    def search(self, query: str) -> list[Entry]:
-        q = query.strip().lower()
-        items = sorted(self.entries, key=lambda e: e.site.lower())
-        if not q:
-            return items
-        return [e for e in items
-                if q in e.site.lower() or q in e.username.lower() or q in e.url.lower()]
 
     # ---- security reports ----------------------------------------------
 
     def health_report(self) -> dict:
-        """Find weak and reused passwords."""
-        weak = [e for e in self.entries if check_strength(e.password).score <= 1]
+        """Find weak and reused passwords among logins outside the trash."""
+        logins = [e for e in self.active() if e.type == "login" and e.password]
+        weak = [e for e in logins if check_strength(e.password).score <= 1]
         by_pw: dict[str, list[Entry]] = {}
-        for e in self.entries:
+        for e in logins:
             by_pw.setdefault(e.password, []).append(e)
         reused = [group for group in by_pw.values() if len(group) > 1]
-        return {"total": len(self.entries), "weak": weak, "reused": reused}
+        return {"total": len(self.active()), "weak": weak, "reused": reused}
 
     # ---- master password / locking -------------------------------------
 
@@ -583,6 +882,7 @@ class Vault:
         """Forget the key and the decrypted entries."""
         self._key = None
         self.entries = []
+        self.folders = []
 
     @property
     def locked(self) -> bool:
@@ -591,6 +891,20 @@ class Vault:
     def _require_unlocked(self) -> None:
         if self._key is None:
             raise VaultError("Vault is locked")
+
+
+def search_text(e: Entry) -> str:
+    """Everything search looks at for an item, lower-cased. Secrets
+    (passwords, card numbers and codes, hidden fields) are not included."""
+    parts = [e.site, e.username, e.url, e.folder]
+    if e.type == "card":
+        parts += [e.card.get("cardholder", ""), e.card.get("brand", "")]
+    elif e.type == "identity":
+        parts += [e.identity.get(k, "") for k in
+                  ("first_name", "last_name", "email", "company", "username", "phone")]
+    parts += [f["name"] for f in e.fields]
+    parts += [f["value"] for f in e.fields if f["type"] == "text"]
+    return "\n".join(parts).lower()
 
 
 BACKUP_AAD = b"ShieldPassVault-backup-v1"  # differs from the vault's AAD
@@ -604,12 +918,15 @@ def _normalise_totp(text: str) -> str:
 
 
 def _entry_fingerprint(e: Entry) -> tuple:
-    return (e.site.strip().lower(), e.username.strip().lower(), e.password,
-            e.url.strip(), e.notes, e.totp)
+    return (e.type, e.site.strip().lower(), e.username.strip().lower(), e.password,
+            e.url.strip(), e.notes, e.totp,
+            json.dumps(e.card, sort_keys=True), json.dumps(e.identity, sort_keys=True),
+            json.dumps(e.fields, sort_keys=True))
 
 
 def read_backup(path: str, password: str) -> list[Entry]:
-    """Decrypt a backup made by Vault.export_backup and return its entries.
+    """Decrypt a backup made by Vault.export_backup and return its entries
+    (folder names are kept on each entry).
 
     Raises WrongPasswordError for a wrong password or a modified file, and
     VaultError if the file is not a Shield PassVault backup.
@@ -638,14 +955,9 @@ def read_backup(path: str, password: str) -> list[Entry]:
     key = derive_key(password, salt, n, r, p)
     plaintext = decrypt(key, nonce, ciphertext, BACKUP_AAD)
     try:
-        items = json.loads(plaintext.decode("utf-8"))
-        entries = [Entry(**item) for item in items]
+        entries, _folders = _entries_from_plaintext(plaintext)
         for e in entries:
-            if not all(isinstance(getattr(e, f), str)
-                       for f in ("site", "username", "password", "url", "notes", "id", "totp")) \
-                    or not isinstance(e.favorite, bool):
-                raise TypeError("bad field type")
-            e.totp = _normalise_totp(e.totp)
+            _check_entry(e)
     except (ValueError, TypeError, VaultError) as exc:
         raise VaultError(f"Backup contents are invalid: {exc}") from exc
     return entries
