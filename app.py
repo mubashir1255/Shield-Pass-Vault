@@ -20,10 +20,11 @@ from urllib.parse import urlparse
 from vault_core import (Vault, VaultError, WrongPasswordError, LoginGuard,
                         generate_password, check_strength, read_backup,
                         parse_totp, totp_code, seconds_remaining,
+                        ITEM_TYPES, ITEM_TYPE_LABELS, TRASH_DAYS,
                         MIN_MASTER_LENGTH, BACKUP_EXTENSION)
 
 APP_NAME = "Shield PassVault"
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.1.0"
 DATA_DIR = os.environ.get("SHIELD_VAULT_DIR",
                           os.path.join(os.path.expanduser("~"), ".shield_passvault"))
 VAULT_PATH = os.path.join(DATA_DIR, "vault.json")
@@ -260,8 +261,84 @@ def chip(parent, text, fg, bg):
 # Main application
 # --------------------------------------------------------------------------
 
-FILTERS = (("all", "All items"), ("favorites", "Favorites"), ("totp", "Authenticator"),
-           ("weak", "Weak passwords"), ("reused", "Reused passwords"))
+FILTER_LABELS = {"all": "All items", "favorites": "Favorites", "totp": "Authenticator",
+                 "weak": "Weak passwords", "reused": "Reused passwords", "trash": "Trash"}
+TYPE_PLURALS = {"login": "Logins", "card": "Cards", "identity": "Identities",
+                "note": "Secure notes"}
+NO_FOLDER = "No folder"
+CARD_BRANDS = ("", "Visa", "Mastercard", "American Express", "Discover", "JCB", "UnionPay",
+               "Other")
+
+TOTP_HELP = (
+    "An authenticator key lets Shield PassVault make the same 6-digit login codes "
+    "that apps like Google Authenticator or Microsoft Authenticator make.\n\n"
+    "How to add one:\n"
+    "1. On the website, open the security settings and turn on two-step "
+    "verification (2FA). Choose \"authenticator app\".\n"
+    "2. The site shows a QR code. Click the link under it, such as \"Can't scan it?\" "
+    "or \"Enter a setup key\", to see the key as text, for example "
+    "JBSW Y3DP EHPK 3PXP.\n"
+    "3. Paste that key here (or an otpauth:// link) and save the item.\n"
+    "4. The site asks for a code to finish: copy it from this item's details.\n\n"
+    "From then on the site asks for a code when you log in, and the code changes "
+    "every 30 seconds.\n\n"
+    "The key is a secret like a password: it is stored encrypted, and anyone who has "
+    "it can make your codes. Leave the field empty if the site has no 2FA.")
+
+
+def filter_title(key: str) -> str:
+    if key.startswith("type:"):
+        return TYPE_PLURALS[key[5:]]
+    if key == "folder:":
+        return NO_FOLDER
+    if key.startswith("folder:"):
+        return key[7:]
+    return FILTER_LABELS[key]
+
+
+def shorten(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def item_subtitle(e) -> str:
+    """The grey second line of an item in the list."""
+    if e.type == "card":
+        digits = "".join(ch for ch in e.card.get("number", "") if ch.isdigit())
+        brand = e.card.get("brand") or "Card"
+        return f"{brand}, *{digits[-4:]}" if digits else brand
+    if e.type == "identity":
+        i = e.identity
+        name = " ".join(x for x in (i.get("first_name"), i.get("last_name")) if x)
+        return name or i.get("email") or "—"
+    if e.type == "note":
+        first = e.notes.strip().splitlines()[0] if e.notes.strip() else ""
+        return shorten(first, 40) or "—"
+    return e.username or "—"
+
+
+def item_icon(parent, e, bg, size=34):
+    """A login shows its first letter; other types show a small drawn icon."""
+    if e.type == "login":
+        return avatar(parent, e.site, bg, size)
+    c = tk.Canvas(parent, width=size, height=size, bg=bg, highlightthickness=0)
+    c.create_oval(1, 1, size - 1, size - 1, fill=PRIMARY_LIGHT, outline=PRIMARY_LIGHT)
+    k = size / 34  # the shapes are drawn for 34 px and scaled
+
+    def pts(*xy):
+        return [v * k for v in xy]
+    w = max(1.5, 2 * k)
+    if e.type == "card":
+        c.create_rectangle(*pts(9, 11, 25, 23), outline=PRIMARY, width=w)
+        c.create_line(*pts(9, 15, 25, 15), fill=PRIMARY, width=w)
+    elif e.type == "identity":
+        c.create_oval(*pts(13, 8, 21, 16), outline=PRIMARY, width=w)
+        c.create_arc(*pts(9, 18, 25, 32), start=0, extent=180, style="arc",
+                     outline=PRIMARY, width=w)
+    else:
+        c.create_rectangle(*pts(11, 8, 23, 26), outline=PRIMARY, width=w)
+        for y in (13, 17, 21):
+            c.create_line(*pts(14, y, 20, y), fill=PRIMARY, width=max(1, 1.5 * k))
+    return c
 
 TOTP_WARN_SECONDS = 5  # countdown turns red for the last few seconds
 
@@ -296,14 +373,15 @@ class ShieldPassVaultApp(tk.Tk):
         self.page = None
         self.filter = "all"
         self.selected_id: str | None = None
-        self._password_visible = False
+        self._revealed: set[str] = set()   # hidden fields shown in the details
+        self._detail_scroll = None
         self._totp_job = None
         self._totp_view = None
 
         for event in ("<Key>", "<Button>", "<Motion>"):
             self.bind_all(event, self._touch, add="+")
         self.bind("<Control-f>", lambda _e: self._shortcut(self._focus_search))
-        self.bind("<Control-n>", lambda _e: self._shortcut(self.open_entry_dialog))
+        self.bind("<Control-n>", lambda _e: self._shortcut(lambda: self.open_entry_dialog()))
         self.bind("<Control-l>", lambda _e: self._shortcut(self.lock))
         self.bind("<Up>", lambda e: self._move_selection(-1, e))
         self.bind("<Down>", lambda e: self._move_selection(1, e))
@@ -347,12 +425,30 @@ class ShieldPassVaultApp(tk.Tk):
         st.map("TButton", background=[("active", HOVER), ("disabled", BG)],
                foreground=[("disabled", MUTED)],
                lightcolor=[("active", HOVER)], darkcolor=[("active", HOVER)])
-        st.configure("Small.TButton", padding=(8, 4), font=font(9, "bold"))
+        st.configure("Small.TButton", padding=(10, 4), font=font(9, "bold"), width=-6)
         st.configure("Primary.TButton", background=PRIMARY, foreground="white",
                      bordercolor=PRIMARY, lightcolor=PRIMARY, darkcolor=PRIMARY, focuscolor=PRIMARY)
         st.map("Primary.TButton",
                background=[("active", PRIMARY_DARK)], bordercolor=[("active", PRIMARY_DARK)],
                lightcolor=[("active", PRIMARY_DARK)], darkcolor=[("active", PRIMARY_DARK)])
+        st.configure("SmallDanger.TButton", foreground=DANGER, padding=(10, 4), font=font(9, "bold"),
+                     width=-6)
+        st.map("SmallDanger.TButton", background=[("active", DANGER_LIGHT)],
+               lightcolor=[("active", DANGER_LIGHT)], darkcolor=[("active", DANGER_LIGHT)])
+        st.configure("Link.TButton", background=CARD, foreground=PRIMARY, bordercolor=CARD,
+                     lightcolor=CARD, darkcolor=CARD, padding=0, font=font(9, "underline"))
+        st.map("Link.TButton", background=[("active", CARD)], lightcolor=[("active", CARD)],
+               darkcolor=[("active", CARD)], foreground=[("active", PRIMARY_DARK)])
+        st.configure("Section.TLabel", background=CARD, foreground=TEXT, font=font(11, "bold"))
+        st.configure("TCombobox", fieldbackground=CARD, background=CARD, foreground=TEXT,
+                     bordercolor=BORDER, arrowcolor=MUTED, lightcolor=CARD, darkcolor=CARD,
+                     padding=6, selectbackground=CARD, selectforeground=TEXT)
+        st.map("TCombobox", fieldbackground=[("readonly", CARD)],
+               bordercolor=[("focus", PRIMARY)], lightcolor=[("focus", PRIMARY)],
+               selectbackground=[("readonly", CARD)], selectforeground=[("readonly", TEXT)])
+        self.option_add("*TCombobox*Listbox.font", font(10))
+        self.option_add("*TCombobox*Listbox.selectBackground", PRIMARY_LIGHT)
+        self.option_add("*TCombobox*Listbox.selectForeground", PRIMARY)
         st.configure("Danger.TButton", background=CARD, foreground=DANGER, bordercolor=BORDER)
         st.map("Danger.TButton", background=[("active", DANGER_LIGHT)],
                lightcolor=[("active", DANGER_LIGHT)], darkcolor=[("active", DANGER_LIGHT)])
@@ -554,23 +650,13 @@ class ShieldPassVaultApp(tk.Tk):
         page.columnconfigure(1, weight=1)
         page.rowconfigure(0, weight=1)
 
-        # Left: filters
+        # Left: filters, item types, folders and the trash (scrolls if long)
         side = card(page, padding=0)
         side.grid(row=0, column=0, sticky="nsw", padx=(0, 16))
-        tk.Label(side, text="FILTERS", bg=CARD, fg=MUTED, font=font(8, "bold"),
-                 anchor="w", padx=16, pady=12).pack(fill="x")
-        self.filter_rows = {}
-        for key, label in FILTERS:
-            row = tk.Frame(side, bg=CARD, cursor="hand2", width=200, height=36)
-            row.pack(fill="x")
-            row.pack_propagate(False)
-            name = tk.Label(row, text=label, bg=CARD, fg=TEXT, font=font(10), anchor="w", padx=16)
-            name.pack(side="left", fill="y")
-            count = tk.Label(row, text="0", bg=CARD, fg=MUTED, font=font(9), padx=16)
-            count.pack(side="right", fill="y")
-            for w in (row, name, count):
-                w.bind("<Button-1>", lambda _e, k=key: self.set_filter(k))
-            self.filter_rows[key] = (row, name, count)
+        side.configure(width=210)
+        side.pack_propagate(False)
+        self.side = ScrollFrame(side)
+        self.side.pack(fill="both", expand=True, pady=(0, 6))
 
         # Middle: search + list
         middle = card(page, padding=0)
@@ -579,8 +665,11 @@ class ShieldPassVaultApp(tk.Tk):
         bar.pack(fill="x")
         self.list_title = tk.Label(bar, text="All items", bg=CARD, fg=TEXT, font=font(13, "bold"))
         self.list_title.pack(side="left")
-        ttk.Button(bar, text="+ New item", style="Primary.TButton",
-                   command=lambda: self.open_entry_dialog()).pack(side="right")
+        self.new_button = ttk.Button(bar, text="+ New  ▾", style="Primary.TButton",
+                                     command=self._new_menu)
+        self.new_button.pack(side="right")
+        self.list_actions = tk.Frame(bar, bg=CARD)
+        self.list_actions.pack(side="left", padx=(12, 0))
         search_row = tk.Frame(middle, bg=CARD, padx=14)
         search_row.pack(fill="x", pady=(0, 10))
         self.search_var = tk.StringVar()
@@ -601,11 +690,27 @@ class ShieldPassVaultApp(tk.Tk):
         self.detail.pack_propagate(False)
         return page
 
+    def _menu(self):
+        return tk.Menu(self, tearoff=0, bg=CARD, fg=TEXT, activebackground=PRIMARY_LIGHT,
+                       activeforeground=PRIMARY, font=font(10), relief="flat", bd=1)
+
+    def _new_menu(self):
+        menu = self._menu()
+        for kind in ITEM_TYPES:
+            menu.add_command(label=ITEM_TYPE_LABELS[kind],
+                             command=lambda k=kind: self.open_entry_dialog(item_type=k))
+        menu.add_separator()
+        menu.add_command(label="Folder", command=self.new_folder)
+        btn = self.new_button
+        menu.tk_popup(btn.winfo_rootx(), btn.winfo_rooty() + btn.winfo_height())
+
     def _placeholder(self, entry, var, text):
         """Grey hint text shown in an empty entry that does not have focus."""
         hint = tk.Label(entry, text=text, bg=CARD, fg=MUTED, font=font(10), cursor="xterm")
 
         def update(*_):
+            if not hint.winfo_exists():
+                return  # its dialog was closed
             try:
                 focused = self.focus_get() is entry
             except (KeyError, tk.TclError):
@@ -627,32 +732,117 @@ class ShieldPassVaultApp(tk.Tk):
         self.refresh_list()
 
     def _filtered_entries(self):
-        report = self.vault.health_report()
+        v = self.vault
+        active = v.active()
+        report = v.health_report()
         weak = {e.id for e in report["weak"]}
         reused = {e.id for group in report["reused"] for e in group}
-        counts = {"all": len(self.vault.entries),
-                  "favorites": sum(e.favorite for e in self.vault.entries),
-                  "totp": sum(bool(e.totp) for e in self.vault.entries),
-                  "weak": len(weak), "reused": len(reused)}
-        keep = {"all": lambda e: True, "favorites": lambda e: e.favorite,
-                "totp": lambda e: bool(e.totp),
-                "weak": lambda e: e.id in weak, "reused": lambda e: e.id in reused}[self.filter]
-        return [e for e in self.vault.search(self.search_var.get()) if keep(e)], counts
+        counts = {"all": len(active), "favorites": sum(e.favorite for e in active),
+                  "totp": sum(bool(e.totp) for e in active),
+                  "weak": len(weak), "reused": len(reused),
+                  "trash": len(v.entries) - len(active),
+                  "folder:": sum(not e.folder for e in active)}
+        for kind in ITEM_TYPES:
+            counts["type:" + kind] = sum(e.type == kind for e in active)
+        for name in v.folders:
+            counts["folder:" + name] = sum(e.folder == name for e in active)
+        if self.filter not in counts:  # e.g. a folder that was renamed or deleted
+            self.filter = "all"
+        f = self.filter
+        if f in ("all", "trash"):
+            keep = lambda e: True
+        elif f == "favorites":
+            keep = lambda e: e.favorite
+        elif f == "totp":
+            keep = lambda e: bool(e.totp)
+        elif f == "weak":
+            keep = lambda e: e.id in weak
+        elif f == "reused":
+            keep = lambda e: e.id in reused
+        elif f.startswith("type:"):
+            keep = lambda e: e.type == f[5:]
+        else:
+            keep = lambda e: e.folder == f[7:]
+        items = v.search(self.search_var.get(), in_trash=f == "trash")
+        return [e for e in items if keep(e)], counts
+
+    def _render_sidebar(self, counts):
+        inner = self.side.inner
+        for w in inner.winfo_children():
+            w.destroy()
+
+        def heading(text, add=None):
+            row = tk.Frame(inner, bg=CARD)
+            row.pack(fill="x", pady=(6, 0))
+            tk.Label(row, text=text, bg=CARD, fg=MUTED, font=font(8, "bold"), anchor="w",
+                     padx=16, pady=8).pack(side="left")
+            if add:
+                plus = tk.Label(row, text="+", bg=CARD, fg=PRIMARY, font=font(13, "bold"),
+                                padx=14, cursor="hand2")
+                plus.pack(side="right")
+                plus.bind("<Button-1>", lambda _e: add())
+
+        def item(key, label):
+            active = key == self.filter
+            bg = PRIMARY_LIGHT if active else CARD
+            row = tk.Frame(inner, bg=bg, cursor="hand2", height=32)
+            row.pack(fill="x")
+            row.pack_propagate(False)
+            name = tk.Label(row, text=shorten(label, 20), bg=bg, fg=PRIMARY if active else TEXT,
+                            font=font(10, "bold" if active else "normal"), anchor="w", padx=16)
+            name.pack(side="left", fill="y")
+            count = tk.Label(row, text=str(counts.get(key, 0)), bg=bg, fg=MUTED, font=font(9),
+                             padx=14)
+            count.pack(side="right", fill="y")
+            parts = (row, name, count)
+
+            def paint(colour):
+                for p in parts:
+                    p.configure(bg=colour)
+            for w in parts:
+                w.bind("<Button-1>", lambda _e, k=key: self.set_filter(k))
+                if not active:
+                    w.bind("<Enter>", lambda _e: paint(HOVER))
+                    w.bind("<Leave>", lambda _e: paint(CARD))
+                if key.startswith("folder:") and key != "folder:":
+                    w.bind("<Button-3>", lambda ev, n=key[7:]: self._folder_menu(ev, n))
+
+        heading("VAULT")
+        for key in ("all", "favorites", "totp"):
+            item(key, FILTER_LABELS[key])
+        heading("TYPES")
+        for kind in ITEM_TYPES:
+            item("type:" + kind, TYPE_PLURALS[kind])
+        heading("FOLDERS", add=self.new_folder)
+        for name in self.vault.folders:
+            item("folder:" + name, name)
+        item("folder:", NO_FOLDER)
+        tk.Frame(inner, bg=DIVIDER, height=1).pack(fill="x", pady=6)
+        item("trash", "Trash")
+        self.side.bind_wheel(inner)
+
+    def _render_list_actions(self):
+        box = self.list_actions
+        for w in box.winfo_children():
+            w.destroy()
+        f = self.filter
+        if f.startswith("folder:") and f != "folder:":
+            name = f[7:]
+            ttk.Button(box, text="Rename", style="Small.TButton",
+                       command=lambda: self.rename_folder(name)).pack(side="left")
+            ttk.Button(box, text="Delete folder", style="SmallDanger.TButton",
+                       command=lambda: self.delete_folder(name)).pack(side="left", padx=(6, 0))
+        elif f == "trash" and self.vault.trash():
+            ttk.Button(box, text="Empty trash", style="SmallDanger.TButton",
+                       command=self.empty_trash).pack(side="left")
 
     def refresh_list(self):
         if not self.vault or self.vault.locked or self.page not in (None, "vault"):
             return
         entries, counts = self._filtered_entries()
-
-        for key, (row, name, count) in self.filter_rows.items():
-            active = key == self.filter
-            bg = PRIMARY_LIGHT if active else CARD
-            for w in (row, name, count):
-                w.configure(bg=bg)
-            name.configure(fg=PRIMARY if active else TEXT,
-                           font=font(10, "bold" if active else "normal"))
-            count.configure(text=str(counts[key]))
-        self.list_title.configure(text=dict(FILTERS)[self.filter])
+        self._render_sidebar(counts)
+        self.list_title.configure(text=shorten(filter_title(self.filter), 22))
+        self._render_list_actions()
 
         if self.selected_id not in {e.id for e in entries}:
             self.selected_id = None
@@ -660,10 +850,14 @@ class ShieldPassVaultApp(tk.Tk):
             w.destroy()
         self.row_widgets = {}
         if not entries:
-            msg = ("There are no items to list." if not self.search_var.get()
-                   else "No items match your search.")
+            if self.search_var.get():
+                msg = "No items match your search."
+            elif self.filter == "trash":
+                msg = f"The trash is empty.\nDeleted items stay here for {TRASH_DAYS} days."
+            else:
+                msg = "There are no items to list."
             tk.Label(self.list.inner, text=msg, bg=CARD, fg=MUTED, font=font(10),
-                     pady=40).pack(fill="x")
+                     pady=40, justify="center").pack(fill="x")
         for e in entries:
             self._build_row(e)
         self.list.bind_wheel(self.list.inner)
@@ -674,13 +868,13 @@ class ShieldPassVaultApp(tk.Tk):
         bg = PRIMARY_LIGHT if selected else CARD
         row = tk.Frame(self.list.inner, bg=bg, padx=14, pady=9, cursor="hand2")
         row.pack(fill="x")
-        avatar(row, e.site, bg).pack(side="left", padx=(0, 12))
+        item_icon(row, e, bg).pack(side="left", padx=(0, 12))
         text = tk.Frame(row, bg=bg)
         text.pack(side="left", fill="x", expand=True)
         title = tk.Label(text, text=e.site, bg=bg, fg=PRIMARY if selected else TEXT,
                          font=font(10, "bold"), anchor="w")
         title.pack(fill="x")
-        sub = tk.Label(text, text=e.username or "—", bg=bg, fg=MUTED, font=font(9), anchor="w")
+        sub = tk.Label(text, text=item_subtitle(e), bg=bg, fg=MUTED, font=font(9), anchor="w")
         sub.pack(fill="x")
         parts = [row, text, title, sub]
         if e.favorite:
@@ -710,7 +904,7 @@ class ShieldPassVaultApp(tk.Tk):
     def select(self, entry_id):
         old = self.selected_id
         self.selected_id = entry_id
-        self._password_visible = False
+        self._revealed = set()
         if old in self.row_widgets:
             row, paint, title = self.row_widgets[old]
             paint(CARD)
@@ -739,11 +933,14 @@ class ShieldPassVaultApp(tk.Tk):
                 not isinstance(event.widget, (ttk.Entry, tk.Entry, tk.Text)):
             self.delete_selected()
 
+    # ---- item details ---------------------------------------------------
+
     def _render_detail(self):
         self._cancel_totp()
         d = self.detail
         for w in d.winfo_children():
             w.destroy()
+        self._detail_scroll = None
         e = self.vault.get(self.selected_id) if self.selected_id else None
         if e is None:
             empty = tk.Frame(d, bg=CARD)
@@ -754,32 +951,49 @@ class ShieldPassVaultApp(tk.Tk):
 
         footer = tk.Frame(d, bg=CARD)
         footer.pack(side="bottom", fill="x")
-        ttk.Label(footer, text=f"Updated: {format_time(e.updated)}\n"
-                               f"Created: {format_time(e.created)}",
-                  style="Muted.TLabel", justify="left").pack(anchor="w", pady=(0, 12))
+        dates = f"Updated: {format_time(e.updated)}\nCreated: {format_time(e.created)}"
+        if e.deleted:
+            dates += f"\nDeleted: {format_time(e.deleted)}"
+        ttk.Label(footer, text=dates, style="Muted.TLabel", justify="left").pack(
+            anchor="w", pady=(0, 12))
         btns = tk.Frame(footer, bg=CARD)
         btns.pack(fill="x")
-        ttk.Button(btns, text="Edit", style="Primary.TButton",
-                   command=self.edit_selected).pack(side="left")
-        ttk.Button(btns, text="Delete", style="Danger.TButton",
-                   command=self.delete_selected).pack(side="right")
+        if e.deleted:
+            ttk.Button(btns, text="Restore", style="Primary.TButton",
+                       command=self.restore_selected).pack(side="left")
+            ttk.Button(btns, text="Delete forever", style="Danger.TButton",
+                       command=self.delete_selected).pack(side="right")
+        else:
+            ttk.Button(btns, text="Edit", style="Primary.TButton",
+                       command=self.edit_selected).pack(side="left")
+            ttk.Button(btns, text="Delete", style="Danger.TButton",
+                       command=self.delete_selected).pack(side="right")
 
         # Everything above the buttons scrolls if it is taller than the panel.
         scroll = ScrollFrame(d)
         scroll.pack(fill="both", expand=True, pady=(0, 12))
+        self._detail_scroll = scroll
         body = scroll.inner
 
         top = tk.Frame(body, bg=CARD)
         top.pack(fill="x")
-        avatar(top, e.site, CARD, size=44).pack(side="left", padx=(0, 12))
+        item_icon(top, e, CARD, size=44).pack(side="left", padx=(0, 12))
         head = tk.Frame(top, bg=CARD)
         head.pack(side="left", fill="x", expand=True)
-        ttk.Label(head, text=e.site, style="CardTitle.TLabel", wraplength=230).pack(anchor="w")
-        ttk.Label(head, text="Login", style="Muted.TLabel").pack(anchor="w")
-        star = tk.Label(top, text="★" if e.favorite else "☆", bg=CARD, cursor="hand2",
-                        fg="#E0A800" if e.favorite else MUTED, font=font(18))
-        star.pack(side="right")
-        star.bind("<Button-1>", lambda _e: self.toggle_favorite())
+        ttk.Label(head, text=e.site, style="CardTitle.TLabel", wraplength=220).pack(anchor="w")
+        kind = ITEM_TYPE_LABELS[e.type] + (f"  ·  {e.folder}" if e.folder else "")
+        ttk.Label(head, text=kind, style="Muted.TLabel", wraplength=220).pack(anchor="w")
+        if not e.deleted:
+            star = tk.Label(top, text="★" if e.favorite else "☆", bg=CARD, cursor="hand2",
+                            fg="#E0A800" if e.favorite else MUTED, font=font(18))
+            star.pack(side="right")
+            star.bind("<Button-1>", lambda _e: self.toggle_favorite())
+        else:
+            days = max(0, TRASH_DAYS - int((time.time() - e.deleted) // 86400))
+            tk.Label(body, text=f"In the trash. Deleted for good in {days} "
+                                f"day{'' if days == 1 else 's'} unless you restore it.",
+                     bg=WARNING_LIGHT, fg=WARNING, font=font(9, "bold"), padx=10, pady=8,
+                     anchor="w", justify="left", wraplength=290).pack(fill="x", pady=(12, 0))
 
         tk.Frame(body, bg=DIVIDER, height=1).pack(fill="x", pady=16)
 
@@ -796,31 +1010,126 @@ class ShieldPassVaultApp(tk.Tk):
                       justify="left").pack(anchor="w", pady=(4, 0))
             return box
 
-        if e.username:
-            field("USERNAME", e.username, [("Copy", self.copy_username)])
-        shown = e.password if self._password_visible else "•" * min(len(e.password), 16)
-        pw_box = field("PASSWORD", shown,
-                       [("Hide" if self._password_visible else "Show", self._toggle_password),
-                        ("Copy", self.copy_password)], style="Mono.TLabel")
-        chips = tk.Frame(pw_box, bg=CARD)
-        chips.pack(anchor="w", pady=(6, 0))
-        s = check_strength(e.password)
-        light = [DANGER_LIGHT, DANGER_LIGHT, WARNING_LIGHT, SUCCESS_LIGHT, SUCCESS_LIGHT][s.score]
-        chip(chips, s.label, STRENGTH_COLOURS[s.score], light).pack(side="left")
-        others = [o.site for o in self.vault.entries if o.password == e.password and o.id != e.id]
-        if others:
-            chip(chips, f"Reused on {len(others)} other item{'s' if len(others) > 1 else ''}",
-                 DANGER, DANGER_LIGHT).pack(side="left", padx=6)
-        if e.totp:
-            self._render_totp(body, e)
-        if e.url:
-            buttons = [("Copy", lambda: self._copy(e.url))]
-            if safe_web_url(e.url):
-                buttons.insert(0, ("Open", lambda: webbrowser.open(safe_web_url(e.url))))
-            field("WEBSITE", e.url, buttons)
+        def copy_field(caption, value, what="Copied"):
+            if value:
+                field(caption, value, [("Copy", lambda: self._copy(value))])
+
+        def secret_field(key, caption, value, what):
+            """A hidden value with Show/Hide and Copy buttons."""
+            if not value:
+                return None
+            shown = key in self._revealed
+            return field(caption, value if shown else "•" * min(len(value), 16),
+                         [("Hide" if shown else "Show", lambda: self._toggle_reveal(key)),
+                          ("Copy", lambda: self._copy(value, secret=True, what=what))],
+                         style="Mono.TLabel")
+
+        if e.type == "login":
+            copy_field("USERNAME", e.username)
+            pw_box = secret_field("password", "PASSWORD", e.password, "Password")
+            if pw_box:
+                chips = tk.Frame(pw_box, bg=CARD)
+                chips.pack(anchor="w", pady=(6, 0))
+                s = check_strength(e.password)
+                light = [DANGER_LIGHT, DANGER_LIGHT, WARNING_LIGHT, SUCCESS_LIGHT,
+                         SUCCESS_LIGHT][s.score]
+                chip(chips, s.label, STRENGTH_COLOURS[s.score], light).pack(side="left")
+                others = [o.site for o in self.vault.active() if o.type == "login"
+                          and o.password == e.password and o.id != e.id]
+                if others:
+                    chip(chips, f"Reused on {len(others)} other item"
+                                f"{'s' if len(others) > 1 else ''}",
+                         DANGER, DANGER_LIGHT).pack(side="left", padx=6)
+            if e.totp:
+                self._render_totp(body, e)
+            if e.url:
+                buttons = [("Copy", lambda: self._copy(e.url))]
+                if safe_web_url(e.url):
+                    buttons.insert(0, ("Open", lambda: webbrowser.open(safe_web_url(e.url))))
+                field("WEBSITE", e.url, buttons)
+            if e.password_history:
+                n = len(e.password_history)
+                field("PASSWORD HISTORY", f"{n} earlier password{'s' if n != 1 else ''}",
+                      [("View", lambda: self.show_password_history(e))])
+        elif e.type == "card":
+            c = e.card
+            copy_field("CARDHOLDER NAME", c.get("cardholder", ""))
+            if c.get("brand"):
+                field("BRAND", c["brand"])
+            secret_field("card.number", "NUMBER", c.get("number", ""), "Card number")
+            exp = " / ".join(x for x in (c.get("exp_month", ""), c.get("exp_year", "")) if x)
+            copy_field("EXPIRATION", exp)
+            secret_field("card.code", "SECURITY CODE", c.get("code", ""), "Security code")
+        elif e.type == "identity":
+            i = e.identity
+            copy_field("NAME", " ".join(x for x in (i.get("title"), i.get("first_name"),
+                                                    i.get("middle_name"), i.get("last_name"))
+                                        if x))
+            for key, caption in (("username", "USERNAME"), ("company", "COMPANY"),
+                                 ("email", "EMAIL"), ("phone", "PHONE")):
+                copy_field(caption, i.get(key, ""))
+            city = " ".join(x for x in (i.get("city", "") + ("," if i.get("city") and
+                                        (i.get("state") or i.get("postal_code")) else ""),
+                                        i.get("state", ""), i.get("postal_code", "")) if x)
+            copy_field("ADDRESS", "\n".join(x for x in (i.get("address1"), i.get("address2"),
+                                                        city, i.get("country")) if x))
+            for key, caption in (("ssn", "NATIONAL ID / SSN"), ("passport", "PASSPORT NUMBER"),
+                                 ("license", "LICENSE NUMBER")):
+                secret_field("identity." + key, caption, i.get(key, ""), caption.capitalize())
+
         if e.notes:
-            field("NOTES", e.notes)
+            field("NOTE" if e.type == "note" else "NOTES", e.notes)
+
+        if e.fields:
+            tk.Frame(body, bg=DIVIDER, height=1).pack(fill="x", pady=(2, 14))
+            for n, f in enumerate(e.fields):
+                if f["type"] == "hidden":
+                    secret_field(f"field.{n}", f["name"], f["value"], f["name"])
+                elif f["type"] == "boolean":
+                    field(f["name"], "Yes" if f["value"] == "true" else "No")
+                elif f["value"]:
+                    copy_field(f["name"], f["value"])
+                else:
+                    field(f["name"], "—")
         scroll.bind_wheel(body)
+
+    def _toggle_reveal(self, key):
+        """Show or hide one hidden value, keeping the details scrolled where they were."""
+        pos = self._detail_scroll.canvas.yview()[0] if self._detail_scroll else 0
+        self._revealed ^= {key}
+        self._render_detail()
+        if self._detail_scroll:
+            self.update_idletasks()
+            self._detail_scroll.canvas.yview_moveto(pos)
+
+    def show_password_history(self, e):
+        dlg, body = self._dialog("Password history")
+        ttk.Label(body, text=f"Earlier passwords of '{shorten(e.site, 40)}', newest first.",
+                  style="Muted.TLabel").pack(anchor="w", pady=(0, 10))
+        for h in e.password_history:
+            row = tk.Frame(body, bg=CARD, highlightthickness=1, highlightbackground=DIVIDER,
+                           padx=12, pady=8)
+            row.pack(fill="x", pady=(0, 8))
+            text = tk.Frame(row, bg=CARD)
+            text.pack(side="left", fill="x", expand=True)
+            value = tk.Label(text, text="•" * 12, bg=CARD, fg=TEXT, font=mono(11), anchor="w",
+                             wraplength=260, justify="left")
+            value.pack(fill="x")
+            tk.Label(text, text=f"Changed {format_time(h['changed'])}", bg=CARD, fg=MUTED,
+                     font=font(9), anchor="w").pack(fill="x")
+            pw = h["password"]
+            ttk.Button(row, text="Copy", style="Small.TButton",
+                       command=lambda p=pw: self._copy(p, secret=True)).pack(side="right")
+            show = ttk.Button(row, text="Show", style="Small.TButton")
+            show.pack(side="right", padx=(0, 4))
+
+            def toggle(label=value, button=show, p=pw):
+                hidden = button.cget("text") == "Show"
+                label.configure(text=p if hidden else "•" * 12)
+                button.configure(text="Hide" if hidden else "Show")
+            show.configure(command=toggle)
+        ttk.Button(body, text="Close", command=dlg.destroy).pack(anchor="w", pady=(6, 0))
+        dlg.grab_set()
 
     def _render_totp(self, parent, e):
         """The current authenticator code with a countdown ring, refreshed every second."""
@@ -878,9 +1187,7 @@ class ShieldPassVaultApp(tk.Tk):
             self._totp_job = None
         self._totp_view = None
 
-    def _toggle_password(self):
-        self._password_visible = not self._password_visible
-        self._render_detail()
+    # ---- item actions ---------------------------------------------------
 
     def _selected(self):
         if not self.selected_id:
@@ -911,13 +1218,124 @@ class ShieldPassVaultApp(tk.Tk):
             self.open_entry_dialog(e)
 
     def delete_selected(self):
+        """Move the selected item to the trash, or delete it for good if it is there."""
         e = self._selected()
-        if e and messagebox.askyesno(APP_NAME, f"Delete the item '{e.site}'?\n"
-                                     "This cannot be undone.", parent=self):
+        if not e:
+            return
+        if e.deleted:
+            if not messagebox.askyesno(APP_NAME, f"Delete '{e.site}' forever?\n"
+                                       "This cannot be undone.", parent=self):
+                return
+            self.vault.delete_forever(e.id)
+            status = "Item deleted forever"
+        else:
+            if not messagebox.askyesno(APP_NAME, f"Move '{e.site}' to the trash?\nYou can "
+                                       f"restore it from the trash for {TRASH_DAYS} days.",
+                                       parent=self):
+                return
             self.vault.delete(e.id)
+            status = "Item moved to the trash"
+        self.selected_id = None
+        self.refresh_list()
+        self.set_status(status)
+
+    def restore_selected(self):
+        e = self._selected()
+        if e:
+            self.vault.restore(e.id)
             self.selected_id = None
             self.refresh_list()
-            self.set_status("Item deleted")
+            self.set_status(f"'{shorten(e.site, 30)}' restored")
+
+    def empty_trash(self):
+        n = len(self.vault.trash())
+        if n and messagebox.askyesno(
+                APP_NAME, f"Delete the {n} item{'s' if n != 1 else ''} in the trash forever?\n"
+                          "This cannot be undone.", parent=self):
+            self.vault.empty_trash()
+            self.selected_id = None
+            self.refresh_list()
+            self.set_status("Trash emptied")
+
+    # ---- folders --------------------------------------------------------
+
+    def new_folder(self):
+        def create(name):
+            name = self.vault.add_folder(name)
+            if self.page == "vault":
+                self.set_filter("folder:" + name)
+            self.set_status(f"Folder '{shorten(name, 30)}' created")
+        self._ask_text("New folder", "FOLDER NAME", "", create)
+
+    def rename_folder(self, name):
+        def rename(new):
+            new = self.vault.rename_folder(name, new)
+            if self.filter == "folder:" + name:
+                self.filter = "folder:" + new
+            self.refresh_list()
+            self.set_status("Folder renamed")
+        self._ask_text("Rename folder", "FOLDER NAME", name, rename)
+
+    def delete_folder(self, name):
+        n = sum(e.folder == name for e in self.vault.entries)
+        msg = f"Delete the folder '{name}'?"
+        if n:
+            msg += (f"\nIts {n} item{'s' if n != 1 else ''} will not be deleted; "
+                    f"{'they' if n != 1 else 'it'} will have no folder.")
+        if messagebox.askyesno(APP_NAME, msg, parent=self):
+            self.vault.delete_folder(name)
+            if self.filter == "folder:" + name:
+                self.filter = "all"
+            self.refresh_list()
+            self.set_status("Folder deleted")
+
+    def _folder_menu(self, event, name):
+        menu = self._menu()
+        menu.add_command(label="Rename folder", command=lambda: self.rename_folder(name))
+        menu.add_command(label="Delete folder", command=lambda: self.delete_folder(name))
+        menu.tk_popup(event.x_root, event.y_root)
+
+    # ---- small dialogs --------------------------------------------------
+
+    def _dialog(self, title):
+        dlg = tk.Toplevel(self)
+        dlg.title(title)
+        dlg.configure(bg=CARD)
+        dlg.transient(self)
+        dlg.resizable(False, False)
+        body = ttk.Frame(dlg, style="Card.TFrame", padding=24)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text=title, style="CardTitle.TLabel").pack(anchor="w", pady=(0, 10))
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+        return dlg, body
+
+    def _ask_text(self, title, caption, initial, on_ok):
+        """Ask for one line of text; on_ok(text) may raise VaultError to show an error."""
+        dlg, body = self._dialog(title)
+        ttk.Label(body, text=caption, style="Caption.TLabel").pack(anchor="w")
+        var = tk.StringVar(value=initial)
+        entry = ttk.Entry(body, textvariable=var, width=38)
+        entry.pack(fill="x", pady=(2, 0))
+        err = ttk.Label(body, text="", style="Error.TLabel", wraplength=320)
+        err.pack(anchor="w", pady=6)
+
+        def ok(_event=None):
+            try:
+                on_ok(var.get())
+            except VaultError as exc:
+                err.configure(text=str(exc))
+                return
+            dlg.destroy()
+
+        btns = ttk.Frame(body, style="Card.TFrame")
+        btns.pack(fill="x", pady=(6, 0))
+        ttk.Button(btns, text="Save", style="Primary.TButton", command=ok).pack(side="left")
+        ttk.Button(btns, text="Cancel", command=dlg.destroy).pack(side="left", padx=8)
+        dlg.bind("<Return>", ok)
+        dlg.grab_set()
+        entry.focus_set()
+        entry.select_range(0, "end")
+        return dlg
 
     def _focus_search(self):
         self.show_page("vault")
@@ -928,93 +1346,291 @@ class ShieldPassVaultApp(tk.Tk):
             action()
         return "break"
 
-    def open_entry_dialog(self, entry=None):
+    # ---- add / edit dialog ----------------------------------------------
+
+    def open_entry_dialog(self, entry=None, item_type=None):
+        if entry is not None and entry.deleted:
+            return  # items in the trash are restored before they are edited
+        if entry is not None:
+            kind = entry.type
+        elif item_type:
+            kind = item_type
+        else:
+            kind = self.filter[5:] if self.filter.startswith("type:") else "login"
+        label = ITEM_TYPE_LABELS[kind].lower()
+        title = f"Edit {label}" if entry else f"New {label}"
+
         dlg = tk.Toplevel(self)
-        dlg.title("Edit item" if entry else "New item")
+        dlg.title(title)
         dlg.configure(bg=CARD)
         dlg.transient(self)
-        dlg.resizable(False, False)
-        body = ttk.Frame(dlg, style="Card.TFrame", padding=24)
+        dlg.geometry(f"560x{min(720, self.winfo_screenheight() - 120)}")
+        dlg.minsize(560, 380)
+        dlg.resizable(False, True)
+        header = tk.Frame(dlg, bg=CARD, padx=24, pady=16)
+        header.pack(fill="x")
+        ttk.Label(header, text=title, style="CardTitle.TLabel").pack(anchor="w")
+        tk.Frame(dlg, bg=DIVIDER, height=1).pack(fill="x")
+        footer = tk.Frame(dlg, bg=CARD, padx=24, pady=14)
+        footer.pack(side="bottom", fill="x")
+        tk.Frame(dlg, bg=DIVIDER, height=1).pack(side="bottom", fill="x")
+        scroll = ScrollFrame(dlg)
+        scroll.pack(fill="both", expand=True)
+        body = tk.Frame(scroll.inner, bg=CARD, padx=24, pady=16)
         body.pack(fill="both", expand=True)
-        body.columnconfigure(0, weight=1)
-        ttk.Label(body, text="Edit item" if entry else "New item",
-                  style="CardTitle.TLabel").grid(row=0, column=0, sticky="w", pady=(0, 12))
 
-        fields = {}
-        row = 1
-        for key, label in (("site", "NAME *"), ("username", "USERNAME / EMAIL"),
-                           ("url", "WEBSITE")):
-            ttk.Label(body, text=label, style="Caption.TLabel").grid(row=row, column=0, sticky="w")
-            var = tk.StringVar(value=getattr(entry, key) if entry else "")
-            ttk.Entry(body, textvariable=var, width=46).grid(row=row + 1, column=0, sticky="ew",
-                                                             pady=(2, 10))
-            fields[key] = var
-            row += 2
+        def section(text):
+            ttk.Label(body, text=text, style="Section.TLabel").pack(anchor="w", pady=(10, 10))
 
-        ttk.Label(body, text="PASSWORD *", style="Caption.TLabel").grid(row=row, column=0, sticky="w")
-        pw = PasswordField(body, show_strength=True)
-        pw.grid(row=row + 1, column=0, sticky="ew", pady=(2, 4))
+        def columns():
+            row = tk.Frame(body, bg=CARD)
+            row.pack(fill="x")
+            cols = []
+            for i in range(2):
+                row.columnconfigure(i, weight=1, uniform="cols")
+                col = tk.Frame(row, bg=CARD)
+                col.grid(row=0, column=i, sticky="new", padx=(0 if i == 0 else 12, 0))
+                cols.append(col)
+            return cols
+
+        def caption(parent, text):
+            ttk.Label(parent, text=text, style="Caption.TLabel").pack(anchor="w")
+
+        def text_input(parent, cap, value=""):
+            box = tk.Frame(parent, bg=CARD)
+            box.pack(fill="x", pady=(0, 10))
+            caption(box, cap)
+            var = tk.StringVar(value=value)
+            ttk.Entry(box, textvariable=var).pack(fill="x", pady=(2, 0))
+            return var
+
+        def secret_input(parent, cap, value="", strength=False):
+            box = tk.Frame(parent, bg=CARD)
+            box.pack(fill="x", pady=(0, 10))
+            caption(box, cap)
+            f = PasswordField(box, show_strength=strength, width=20)
+            f.pack(fill="x", pady=(2, 0))
+            f.set(value)
+            return f
+
+        def choice(parent, cap, values, value="", readonly=False):
+            box = tk.Frame(parent, bg=CARD)
+            box.pack(fill="x", pady=(0, 10))
+            caption(box, cap)
+            var = tk.StringVar(value=value)
+            ttk.Combobox(box, textvariable=var, values=list(values),
+                         state="readonly" if readonly else "normal").pack(fill="x", pady=(2, 0))
+            return var
+
+        def hint(parent, text):
+            ttk.Label(parent, text=text, style="Muted.TLabel", justify="left",
+                      wraplength=470).pack(anchor="w", fill="x", pady=(0, 10))
+
+        # -- name and folder
+        section("Item details")
+        name = text_input(body, "NAME *", entry.site if entry else "")
         if entry:
-            pw.set(entry.password)
-        ttk.Button(body, text="Generate strong password", style="Small.TButton",
-                   command=lambda: pw.set(generate_password(16))).grid(row=row + 2, column=0,
-                                                                         sticky="w", pady=(0, 10))
-        row += 3
+            start_folder = entry.folder
+        elif self.filter.startswith("folder:"):
+            start_folder = self.filter[7:]
+        else:
+            start_folder = ""
+        folder = choice(body, "FOLDER", [NO_FOLDER] + self.vault.folders,
+                        start_folder or NO_FOLDER)
+        hint(body, "Pick a folder, or type a new name to make a folder.")
 
-        ttk.Label(body, text="AUTHENTICATOR KEY (TOTP)", style="Caption.TLabel").grid(
-            row=row, column=0, sticky="w")
-        totp = PasswordField(body)
-        totp.grid(row=row + 1, column=0, sticky="ew", pady=(2, 2))
-        if entry:
-            totp.set(entry.totp)
-        ttk.Label(body, text="Base32 key or otpauth:// link from the site's 2FA setup. "
-                             "Leave empty if the site has none.",
-                  style="Muted.TLabel", wraplength=420).grid(row=row + 2, column=0, sticky="w", pady=(0, 10))
-        row += 3
+        # -- the fields of this type
+        inputs = {}
+        if kind == "login":
+            section("Login")
+            inputs["username"] = text_input(body, "USERNAME / EMAIL",
+                                            entry.username if entry else "")
+            pw = secret_input(body, "PASSWORD *", entry.password if entry else "", strength=True)
+            ttk.Button(body, text="Generate strong password", style="Small.TButton",
+                       command=lambda: pw.set(generate_password(16))).pack(anchor="w",
+                                                                           pady=(0, 10))
+            totp_head = tk.Frame(body, bg=CARD)
+            totp_head.pack(fill="x")
+            caption(totp_head, "AUTHENTICATOR KEY (TOTP)")
+            ttk.Button(totp_head, text="What is this?", style="Link.TButton",
+                       command=lambda: self.explain_totp(dlg)).place(relx=1.0, rely=0.5,
+                                                                     anchor="e")
+            totp = PasswordField(body, width=20)
+            totp.pack(fill="x", pady=(2, 2))
+            totp.set(entry.totp if entry else "")
+            hint(body, "The setup key a site shows when you turn on two-step verification "
+                       "with an authenticator app. Leave empty if the site has none.")
+            inputs["url"] = text_input(body, "WEBSITE", entry.url if entry else "")
+        elif kind == "card":
+            c = entry.card if entry else {}
+            section("Card")
+            inputs["cardholder"] = text_input(body, "CARDHOLDER NAME", c.get("cardholder", ""))
+            number = secret_input(body, "NUMBER", c.get("number", ""))
+            left, right = columns()
+            inputs["brand"] = choice(left, "BRAND", CARD_BRANDS, c.get("brand", ""))
+            inputs["exp_month"] = choice(right, "EXPIRATION MONTH",
+                                         [""] + [f"{m:02d}" for m in range(1, 13)],
+                                         c.get("exp_month", ""), readonly=True)
+            left, right = columns()
+            inputs["exp_year"] = text_input(left, "EXPIRATION YEAR", c.get("exp_year", ""))
+            code = secret_input(right, "SECURITY CODE (CVV)", c.get("code", ""))
+            hint(body, "Leave the brand empty to detect it from the number.")
+        elif kind == "identity":
+            i = entry.identity if entry else {}
+            section("Personal details")
+            left, right = columns()
+            inputs["title"] = choice(left, "TITLE", ("", "Mr", "Mrs", "Ms", "Mx", "Dr"),
+                                     i.get("title", ""))
+            inputs["first_name"] = text_input(right, "FIRST NAME", i.get("first_name", ""))
+            left, right = columns()
+            inputs["middle_name"] = text_input(left, "MIDDLE NAME", i.get("middle_name", ""))
+            inputs["last_name"] = text_input(right, "LAST NAME", i.get("last_name", ""))
+            left, right = columns()
+            inputs["username"] = text_input(left, "USERNAME", i.get("username", ""))
+            inputs["company"] = text_input(right, "COMPANY", i.get("company", ""))
+            section("Contact")
+            left, right = columns()
+            inputs["email"] = text_input(left, "EMAIL", i.get("email", ""))
+            inputs["phone"] = text_input(right, "PHONE", i.get("phone", ""))
+            section("Address")
+            inputs["address1"] = text_input(body, "ADDRESS 1", i.get("address1", ""))
+            inputs["address2"] = text_input(body, "ADDRESS 2", i.get("address2", ""))
+            left, right = columns()
+            inputs["city"] = text_input(left, "CITY / TOWN", i.get("city", ""))
+            inputs["state"] = text_input(right, "STATE / PROVINCE", i.get("state", ""))
+            left, right = columns()
+            inputs["postal_code"] = text_input(left, "POSTAL CODE", i.get("postal_code", ""))
+            inputs["country"] = text_input(right, "COUNTRY", i.get("country", ""))
+            section("Documents")
+            secrets_in = {"ssn": secret_input(body, "NATIONAL ID / SSN", i.get("ssn", ""))}
+            left, right = columns()
+            secrets_in["passport"] = secret_input(left, "PASSPORT NUMBER", i.get("passport", ""))
+            secrets_in["license"] = secret_input(right, "LICENSE NUMBER", i.get("license", ""))
 
-        ttk.Label(body, text="NOTES", style="Caption.TLabel").grid(row=row, column=0, sticky="w")
-        notes = tk.Text(body, width=46, height=4, bg=CARD, fg=TEXT, insertbackground=TEXT,
-                        relief="flat", highlightthickness=1, highlightbackground=BORDER,
-                        highlightcolor=PRIMARY, font=font(10), padx=6, pady=6)
-        notes.grid(row=row + 1, column=0, sticky="ew", pady=(2, 10))
+        # -- notes
+        section("Note" if kind == "note" else "Notes")
+        notes = tk.Text(body, height=8 if kind == "note" else 4, bg=CARD, fg=TEXT,
+                        insertbackground=TEXT, relief="flat", highlightthickness=1,
+                        highlightbackground=BORDER, highlightcolor=PRIMARY, font=font(10),
+                        padx=6, pady=6, wrap="word", width=10)
+        notes.pack(fill="x", pady=(0, 10))
         if entry:
             notes.insert("1.0", entry.notes)
+
+        # -- custom fields
+        section("Custom fields")
+        fields_box = tk.Frame(body, bg=CARD)
+        fields_box.pack(fill="x")
+        field_rows = []
+
+        def add_field(kind_, name_="", value=""):
+            row = tk.Frame(fields_box, bg=CARD)
+            row.pack(fill="x", pady=(0, 8))
+            row.columnconfigure(0, weight=2, uniform="field")
+            row.columnconfigure(1, weight=3, uniform="field")
+            name_var = tk.StringVar(value=name_)
+            name_entry = ttk.Entry(row, textvariable=name_var, width=8)
+            name_entry.grid(row=0, column=0, sticky="ew")
+            self._placeholder(name_entry, name_var, "Field name")
+            if kind_ == "boolean":
+                flag = tk.BooleanVar(value=value == "true")
+                widget = ttk.Checkbutton(row, text="Yes", variable=flag)
+                get = lambda: "true" if flag.get() else "false"
+            elif kind_ == "hidden":
+                widget = PasswordField(row, width=8)
+                widget.set(value)
+                get = widget.get
+            else:
+                val = tk.StringVar(value=value)
+                widget = ttk.Entry(row, textvariable=val, width=8)
+                get = val.get
+            widget.grid(row=0, column=1, sticky="ew", padx=(8, 0))
+            record = {"type": kind_, "name": name_var, "get": get}
+
+            def remove():
+                field_rows.remove(record)
+                row.destroy()
+            ttk.Button(row, text="✕", width=2, style="SmallDanger.TButton",
+                       command=remove).grid(row=0, column=2, padx=(6, 0))
+            field_rows.append(record)
+            scroll.bind_wheel(row)
+            return name_entry
+
+        for f in (entry.fields if entry else []):
+            add_field(f["type"], f["name"], f["value"])
+        adders = tk.Frame(body, bg=CARD)
+        adders.pack(fill="x", pady=(0, 10))
+        ttk.Label(adders, text="Add a field:", style="Muted.TLabel").pack(side="left")
+        for text, kind_ in (("Text", "text"), ("Hidden", "hidden"), ("Yes / No", "boolean")):
+            ttk.Button(adders, text=text, style="Small.TButton",
+                       command=lambda k=kind_: add_field(k).focus_set()).pack(side="left",
+                                                                              padx=(6, 0))
+        hint(body, "Extra details you want to keep with this item, such as a PIN or a "
+                   "security question. Hidden fields are masked like passwords.")
+
         favorite = tk.BooleanVar(value=entry.favorite if entry else False)
-        ttk.Checkbutton(body, text="Favorite", variable=favorite).grid(row=row + 2, column=0,
-                                                                       sticky="w")
-        err = ttk.Label(body, text="", style="Error.TLabel", wraplength=420)
-        err.grid(row=row + 3, column=0, sticky="w", pady=(6, 0))
+        ttk.Checkbutton(body, text="Favorite", variable=favorite).pack(anchor="w")
+
+        err = ttk.Label(footer, text="", style="Error.TLabel", wraplength=500)
+        err.pack(anchor="w")
+
+        def fail(message):
+            err.configure(text=message, padding=(0, 0, 0, 8))
 
         def save():
-            data = {k: v.get() for k, v in fields.items()}
-            data["password"] = pw.get()
-            data["notes"] = notes.get("1.0", "end-1c")
-            data["favorite"] = favorite.get()
-            data["totp"] = totp.get()
-            if data["totp"].strip():
-                try:
-                    parse_totp(data["totp"])
-                except VaultError as exc:
-                    err.configure(text=f"Authenticator key: {exc}")
-                    totp.focus()
+            err.configure(text="", padding=0)
+            folder_name = folder.get().strip()
+            data = {"site": name.get(),
+                    "folder": "" if folder_name == NO_FOLDER else folder_name,
+                    "notes": notes.get("1.0", "end-1c"),
+                    "favorite": favorite.get(),
+                    "fields": [{"name": r["name"].get(), "value": r["get"](),
+                                "type": r["type"]} for r in field_rows]}
+            if kind == "login":
+                data.update(username=inputs["username"].get(), password=pw.get(),
+                            url=inputs["url"].get(), totp=totp.get())
+                if data["totp"].strip():
+                    try:
+                        parse_totp(data["totp"])
+                    except VaultError as exc:
+                        fail(f"Authenticator key: {exc}")
+                        totp.focus()
+                        return
+            elif kind == "card":
+                details = {k: v.get().strip() for k, v in inputs.items()}
+                details.update(number=number.get().strip(), code=code.get().strip())
+                if any(ch not in "0123456789 -" for ch in details["number"]):
+                    fail("The card number can only contain digits.")
                     return
-            reused = [e.site for e in self.vault.entries
-                      if e.password == data["password"] and (not entry or e.id != entry.id)]
-            if reused and not messagebox.askyesno(
-                    APP_NAME, "This password is already used for: " + ", ".join(reused) +
-                    "\nReusing passwords is risky. Save anyway?", parent=dlg):
-                return
+                year = details["exp_year"]
+                if year and not (year.isdigit() and len(year) in (2, 4)):
+                    fail("The expiration year must be 2 or 4 digits, like 2029.")
+                    return
+                data["card"] = details
+            elif kind == "identity":
+                details = {k: v.get() for k, v in inputs.items()}
+                details.update({k: f.get() for k, f in secrets_in.items()})
+                data["identity"] = details
+
+            if kind == "login":
+                reused = [e.site for e in self.vault.active() if e.type == "login"
+                          and e.password == data["password"]
+                          and (not entry or e.id != entry.id)]
+                if reused and not messagebox.askyesno(
+                        APP_NAME, "This password is already used for: " + ", ".join(reused) +
+                        "\nReusing passwords is risky. Save anyway?", parent=dlg):
+                    return
             try:
                 if entry:
                     self.vault.update(entry.id, **data)
                     saved = entry
                 else:
-                    saved = self.vault.add(**data)
+                    saved = self.vault.add(type=kind, **data)
             except VaultError as exc:
-                err.configure(text=str(exc))
+                fail(str(exc))
                 return
             dlg.destroy()
-            if not entry:
+            if self.page == "vault" and saved not in self._filtered_entries()[0]:
                 # Make sure the new item is visible in the list.
                 self.filter = "all"
                 self.search_var.set("")
@@ -1024,13 +1640,17 @@ class ShieldPassVaultApp(tk.Tk):
                 self.list.see(self.row_widgets[saved.id][0])
             self.set_status("Item saved")
 
-        btns = ttk.Frame(body, style="Card.TFrame")
-        btns.grid(row=row + 4, column=0, sticky="ew", pady=(14, 0))
+        btns = tk.Frame(footer, bg=CARD)
+        btns.pack(fill="x")
         ttk.Button(btns, text="Save", style="Primary.TButton", command=save).pack(side="left")
         ttk.Button(btns, text="Cancel", command=dlg.destroy).pack(side="left", padx=8)
+        scroll.bind_wheel(body)
         dlg.bind("<Escape>", lambda _e: dlg.destroy())
         dlg.grab_set()
         dlg.focus_set()
+
+    def explain_totp(self, parent=None):
+        messagebox.showinfo("What is an authenticator key?", TOTP_HELP, parent=parent or self)
 
     # ---- generator page -------------------------------------------------
 
@@ -1129,7 +1749,7 @@ class ShieldPassVaultApp(tk.Tk):
                 (r["total"], "Total items", PRIMARY, "all"),
                 (len(r["weak"]), "Weak passwords", DANGER if r["weak"] else SUCCESS, "weak"),
                 (reused_items, "Reused passwords", DANGER if r["reused"] else SUCCESS, "reused"),
-                (sum(e.favorite for e in self.vault.entries), "Favorites", "#B08800",
+                (sum(e.favorite for e in self.vault.active()), "Favorites", "#B08800",
                  "favorites"))):
             tile = card(self.tiles, padding=18)
             tile.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else 12, 0))
@@ -1257,6 +1877,7 @@ class ShieldPassVaultApp(tk.Tk):
         auto_wrap(ttk.Label(about, text=(f"AES-256-GCM encryption, scrypt key derivation "
                                f"(N=2^15, r=8, p=1).\nAuto-lock after {AUTO_LOCK_SECONDS // 60} "
                                f"minutes, clipboard cleared after {CLIPBOARD_CLEAR_SECONDS}s.\n"
+                               f"Deleted items stay in the trash for {TRASH_DAYS} days.\n"
                                f"Shortcuts: Ctrl+F search, Ctrl+N new item, Ctrl+L lock.\n\n"
                                f"Version {APP_VERSION}\n"
                                f"Vault file: {display_path(VAULT_PATH)}"),
@@ -1288,7 +1909,7 @@ class ShieldPassVaultApp(tk.Tk):
                 err.configure(text=str(exc))
                 return
             dlg.destroy()
-            self.set_status(f"Exported {len(self.vault.entries)} items")
+            self.set_status(f"Exported {len(self.vault.active())} items")
             messagebox.showinfo(APP_NAME, f"Backup saved to:\n{path}\n\n"
                                 "Keep the backup password safe: without it the backup "
                                 "cannot be opened.", parent=self)
