@@ -4,11 +4,11 @@
 
 <p align="center">
 A secure, offline desktop password manager with a built-in authenticator, written in Python.<br>
-Version 1.0.1 · MIT License
+Version 1.1.0 · MIT License
 </p>
 
-Shield PassVault keeps your passwords and two-factor (2FA) keys in one encrypted file on your
-own computer. Everything is encrypted with **AES-256-GCM** under a key derived from a single
+Shield PassVault keeps your passwords, payment cards, identities, secure notes and two-factor
+(2FA) keys in one encrypted file on your own computer. Everything is encrypted with **AES-256-GCM** under a key derived from a single
 master password using **scrypt**. The master password itself is never stored, and nothing is
 ever sent over the network.
 
@@ -33,13 +33,13 @@ ever sent over the network.
 
 ## Install on Windows
 
-Download `ShieldPassVault-1.0.1-windows-x64.exe` from the
+Download `ShieldPassVault-1.1.0-windows-x64.exe` from the
 [Releases page](https://github.com/mubashir1255/Shield-Pass-Vault/releases) and double-click
 it. It is a single program file: nothing is installed and Python is not needed.
 
 The `.exe` is not code-signed, so the first time Windows may show "Windows protected your
 PC". Click **More info**, then **Run anyway**. To check the download, compare
-`Get-FileHash ShieldPassVault-1.0.1-windows-x64.exe` in PowerShell with the `.sha256` file
+`Get-FileHash ShieldPassVault-1.1.0-windows-x64.exe` in PowerShell with the `.sha256` file
 next to it on the Releases page.
 
 Your vault is kept in `C:\Users\<you>\.shield_passvault\`.
@@ -50,17 +50,17 @@ release when the release is published.
 
 ## Install on Linux
 
-Version 1.0.1 is packaged for 64-bit Linux in two forms. Neither needs Python installed.
+Version 1.1.0 is packaged for 64-bit Linux in two forms. Neither needs Python installed.
 
 | File | What it is |
 |---|---|
-| `shield-passvault_1.0.1_amd64.deb` | Installable package for Ubuntu, Debian and Linux Mint: adds Shield PassVault to the app menu and a `shield-passvault` command |
-| `ShieldPassVault-1.0.1-linux-x86_64` | Portable single program file: run it from anywhere, nothing is installed |
+| `shield-passvault_1.1.0_amd64.deb` | Installable package for Ubuntu, Debian and Linux Mint: adds Shield PassVault to the app menu and a `shield-passvault` command |
+| `ShieldPassVault-1.1.0-linux-x86_64` | Portable single program file: run it from anywhere, nothing is installed |
 
 Install the package:
 
 ```bash
-sudo apt install ./shield-passvault_1.0.1_amd64.deb
+sudo apt install ./shield-passvault_1.1.0_amd64.deb
 ```
 
 Then open **Shield PassVault** from the app menu, or run `shield-passvault`. To remove it:
@@ -70,8 +70,8 @@ Then open **Shield PassVault** from the app menu, or run `shield-passvault`. To 
 Run the portable file instead:
 
 ```bash
-chmod +x ShieldPassVault-1.0.1-linux-x86_64
-./ShieldPassVault-1.0.1-linux-x86_64
+chmod +x ShieldPassVault-1.1.0-linux-x86_64
+./ShieldPassVault-1.1.0-linux-x86_64
 ```
 
 ### Building the Linux release yourself
@@ -114,11 +114,15 @@ newer).
 | Feature | Details |
 |---|---|
 | One master password | Unlocks everything; must be at least 8 characters and pass a strength check at setup |
-| Items | Name, username, website, password, notes, an optional 2FA key, and a favorite star |
-| Three-pane layout | Filters on the left, a searchable item list in the middle, the selected item's details on the right |
-| Item details | Copy username or password, show or hide the password, open the website, strength and "reused" labels |
-| Filters | All items, Favorites, Authenticator, Weak passwords and Reused passwords, each with a live count |
-| Keyboard shortcuts | Ctrl+F search, Ctrl+N new item, Ctrl+L lock, ↑/↓ move through items, Delete removes the selected item |
+| Four item types | **Logins** (username, password, website, 2FA key), **Cards** (cardholder, number, brand, expiry, security code), **Identities** (name, contact details, address, ID/passport/license numbers) and **Secure notes** |
+| Folders | Sort items into folders; create, rename and delete them from the sidebar (right-click a folder) or the item window |
+| Trash | Deleted items go to the trash, where you can restore them; they are removed for good after 30 days, or when you empty the trash |
+| Custom fields | Add your own fields to any item: text, hidden (masked like a password) or yes/no |
+| Password history | Each login keeps its last 5 passwords with the date they were changed, so an old one can be recovered |
+| Three-pane layout | Vault filters, item types and folders on the left, a searchable item list in the middle, the selected item's details on the right |
+| Item details | Copy any value, show or hide secrets (password, card number, security code, hidden fields), open the website, strength and "reused" labels |
+| Filters | All items, Favorites, Authenticator, each item type, each folder and the trash, each with a live count |
+| Keyboard shortcuts | Ctrl+F search, Ctrl+N new item, Ctrl+L lock, ↑/↓ move through items, Delete moves the selected item to the trash |
 
 **Security**
 
@@ -148,16 +152,22 @@ newer).
 
 1. **Create your vault.** On first start, choose a master password. The strength meter
    shows how strong it is; it has to reach at least "Fair".
-2. **Add items.** Click **+ New item** (or press Ctrl+N), fill in the name and password, or
+2. **Add items.** Click **+ New** and choose **Login**, **Card**, **Identity** or
+   **Secure note** (Ctrl+N makes a login). For a login, fill in the name and password, or
    click **Generate strong password**. Tick **Favorite** to star it.
-3. **Add a 2FA key (optional).** When a website shows you a QR code for two-factor login,
+3. **Organise.** Pick a folder in the item window, or type a new name to make one. The
+   **+** next to **Folders** in the sidebar also makes one; right-click a folder to rename
+   or delete it. Use **Add a field** for extra details such as a PIN.
+4. **Add a 2FA key (optional).** When a website shows you a QR code for two-factor login,
    it usually also offers a text key ("can't scan the code?"). Paste that key, or the
    `otpauth://` link, into **Authenticator key (TOTP)**. The item then shows the current code.
-4. **Copy what you need.** Select an item and use **Copy** next to the username or
+5. **Copy what you need.** Select an item and use **Copy** next to the username or
    password, or **Copy code** for the 2FA code. The clipboard is cleared after 20 seconds.
-5. **Check your passwords.** The **Reports** page and the **Weak** and **Reused** filters
-   show which passwords to replace.
-6. **Back up.** In **Settings**, use **Export backup…** and keep the file and its password
+6. **Check your passwords.** The **Reports** page shows which passwords are weak or reused;
+   click a tile to list them.
+7. **Delete safely.** **Delete** moves an item to the **Trash**. Select it there to
+   **Restore** it or **Delete forever**.
+8. **Back up.** In **Settings**, use **Export backup…** and keep the file and its password
    somewhere safe.
 
 Click **Lock** (or press Ctrl+L) when you step away; the vault also locks itself after
@@ -201,6 +211,36 @@ Example vault file:
 
 ## Built-in authenticator (TOTP)
 
+### What is an authenticator key?
+
+Many websites can ask for a second proof when you log in, besides your password: a 6-digit
+code that changes every 30 seconds (two-step verification, or 2FA). Normally an app like
+Google Authenticator makes these codes. Shield PassVault can make them too.
+
+When you turn on 2FA with an "authenticator app" on a website, the site gives you a
+**secret key**. It is shown as a QR code, and under it as text if you click something like
+**"Can't scan it?"** or **"Enter a setup key"**. It looks like this:
+
+```
+JBSW Y3DP EHPK 3PXP
+```
+
+That text is the authenticator key. To use it:
+
+1. Open the login item in Shield PassVault, click **Edit**, and paste the key into
+   **Authenticator key (TOTP)**. Save.
+2. The item's details now show a code that changes every 30 seconds.
+3. The website asks for a code to finish turning on 2FA: click **Copy code** and paste it
+   there.
+4. From now on, the site asks for a code each time you log in. Open the item and copy the
+   current code.
+
+The **What is this?** link next to the field in the app explains the same steps. Keep the
+key secret, like a password: anyone who has it can make your codes. If the site has no
+2FA, leave the field empty.
+
+### Adding a key
+
 Items can hold the two-factor key a website gives you when you turn on 2FA. Paste it into
 **Authenticator key (TOTP)** in the New/Edit item window, either as the Base32 key (spaces,
 lowercase and missing `=` padding are fine) or as the `otpauth://totp/...` link behind the
@@ -236,13 +276,14 @@ consider a separate authenticator app.
 
 In **Settings → Encrypted backup**:
 
-- **Export backup…** writes every item to a `.spvault` file. You choose a separate
+- **Export backup…** writes every item (not the trash) to a `.spvault` file, with its
+  type, folder, custom fields and password history. You choose a separate
   password for it (it must pass the same strength check as the master password). The file
   is encrypted exactly like the vault: scrypt with its own random salt, then AES-256-GCM.
   It contains no plaintext.
 - **Import backup…** asks for the backup's password and adds its items to the open vault.
-  Items that are already in the vault (same name, username, password, website, notes and
-  2FA key) are skipped, so importing the same backup twice is safe. Imported items are
+  Items that are already in the vault (identical in every field) are skipped, folders the
+  items use are created, so importing the same backup twice is safe. Imported items are
   re-encrypted under your vault's own master password.
 
 A backup file is marked as a backup and uses different authenticated data from the vault,
@@ -270,12 +311,14 @@ accident.
 python -m unittest -v
 ```
 
-43 tests cover the security core directly, without opening a window:
+55 tests cover the security core directly, without opening a window:
 
 | Group | Tests | What they check |
 |---|---|---|
 | Vault | 17 | Save and reopen, wrong password refused, no plaintext on disk, tampering detected, fresh nonce on every save, edit/delete/search, master password change (including a failed save), favorites, 2FA keys stored encrypted, older vaults still open, locking, the weak/reused report |
 | Backup | 12 | Export and import, no plaintext in the backup, wrong password and tampering refused, vault files not accepted as backups, duplicates skipped, favorites and 2FA keys kept, invalid 2FA keys in a backup refused |
+| Item types | 6 | Cards (brand detected, stored encrypted), identities and secure notes, rules for which fields each type has, only logins in the password report, custom fields, password history |
+| Folders and trash | 6 | Create, rename and delete folders (items keep existing), folder names in any letter case, trash and restore, delete forever and empty trash, items older than 30 days removed, trash not in reports or backups, backups keep types, folders, fields and history |
 | Authenticator | 7 | Every RFC 6238 Appendix B test vector for SHA-1, SHA-256 and SHA-512; Base32 keys with spaces, lowercase or missing padding; `otpauth://` links; invalid keys and HOTP links refused; countdown |
 | Generator and strength | 4 | Length and character sets, options, randomness, strength scores |
 | Login lockout | 3 | Lockout after 3 failures, survives a restart, a damaged lockout file is ignored |
@@ -303,10 +346,14 @@ so it can be tested and reviewed on its own.
 | Unlock | Create vault |
 |---|---|
 | ![Unlock](docs/screenshots/unlock.png) | ![Create vault](docs/screenshots/setup.png) |
-| **Edit item** | **Password generator** |
-| ![Edit item](docs/screenshots/item_dialog.png) | ![Generator](docs/screenshots/generator.png) |
-| **Reports** | **Settings** |
-| ![Reports](docs/screenshots/reports.png) | ![Settings](docs/screenshots/settings.png) |
+| **Card** | **Identity** |
+| ![Card](docs/screenshots/card.png) | ![Identity](docs/screenshots/identity.png) |
+| **Trash** | **Edit item** |
+| ![Trash](docs/screenshots/trash.png) | ![Edit item](docs/screenshots/item_dialog.png) |
+| **Password generator** | **Reports** |
+| ![Generator](docs/screenshots/generator.png) | ![Reports](docs/screenshots/reports.png) |
+| **Settings** | |
+| ![Settings](docs/screenshots/settings.png) | |
 
 ## Limitations and possible improvements
 
@@ -317,11 +364,11 @@ so it can be tested and reviewed on its own.
   the vault.
 - Single-user, single-device: no sync or cloud backup.
 - Vaults and backups saved by this version can't be opened by older versions of the app,
-  because older versions don't know the newer item fields (favorites, 2FA keys). Newer
-  versions open older vaults without any problem.
+  because older versions don't know the newer item fields (item types, folders, custom
+  fields). Newer versions open older vaults without any problem.
 - Possible extensions: a second factor for unlocking the vault itself, a breach check
-  against the Have I Been Pwned k-anonymity API, a dark theme, folders or tags, browser
-  autofill.
+  against the Have I Been Pwned k-anonymity API, a dark theme, a passphrase generator,
+  importing from other password managers, browser autofill.
 
 ## License
 
