@@ -236,6 +236,7 @@ class Entry:
     password: str
     url: str = ""
     notes: str = ""
+    favorite: bool = False
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
     created: float = field(default_factory=time.time)
     updated: float = field(default_factory=time.time)
@@ -315,13 +316,14 @@ class Vault:
     # ---- entries --------------------------------------------------------
 
     def add(self, site: str, username: str, password: str, url: str = "",
-            notes: str = "") -> Entry:
+            notes: str = "", favorite: bool = False) -> Entry:
         self._require_unlocked()
         if not site.strip():
             raise VaultError("Site / app name is required")
         if not password:
             raise VaultError("Password is required")
-        entry = Entry(site.strip(), username.strip(), password, url.strip(), notes)
+        entry = Entry(site.strip(), username.strip(), password, url.strip(), notes,
+                      bool(favorite))
         self.entries.append(entry)
         self.save()
         return entry
@@ -385,9 +387,13 @@ class Vault:
         if "password" in changes and not changes["password"]:
             raise VaultError("Password is required")
         for k, v in changes.items():
-            if k not in ("site", "username", "password", "url", "notes"):
+            if k not in ("site", "username", "password", "url", "notes", "favorite"):
                 raise VaultError(f"Unknown field: {k}")
-            setattr(entry, k, v.strip() if k != "password" and k != "notes" else v)
+            if k == "favorite":
+                v = bool(v)
+            elif k in ("site", "username", "url"):
+                v = v.strip()
+            setattr(entry, k, v)
         entry.updated = time.time()
         self.save()
         return entry
@@ -493,7 +499,8 @@ def read_backup(path: str, password: str) -> list[Entry]:
         entries = [Entry(**item) for item in items]
         for e in entries:
             if not all(isinstance(getattr(e, f), str)
-                       for f in ("site", "username", "password", "url", "notes", "id")):
+                       for f in ("site", "username", "password", "url", "notes", "id")) \
+                    or not isinstance(e.favorite, bool):
                 raise TypeError("bad field type")
     except (ValueError, TypeError) as exc:
         raise VaultError(f"Backup contents are invalid: {exc}") from exc

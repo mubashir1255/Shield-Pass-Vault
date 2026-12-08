@@ -13,10 +13,14 @@ single master password using **scrypt**. The master password itself is never sto
 | Master password vault | One master password unlocks everything; strength-checked at setup |
 | Strong encryption | AES-256-GCM (authenticated encryption) + scrypt key derivation (N=2^15, r=8, p=1) |
 | Tamper detection | Any change to the vault file is detected and refused |
-| Password manager | Add, edit, delete, search entries (site, username, URL, password, notes) |
+| Password manager | Add, edit, delete, search items (name, username, website, password, notes) |
+| Clean three-pane layout | Light blue-and-white theme: filters on the left, item list in the middle, item details on the right |
+| Item details | Copy username/password, show/hide password, open the website, strength and "reused" labels |
+| Favorites and filters | Star items; filter by All items, Favorites, Weak passwords, Reused passwords |
+| Keyboard shortcuts | Ctrl+F search, Ctrl+N new item, Ctrl+L lock, ↑/↓ move through items, Delete removes the selected item |
 | Password generator | Cryptographically secure (`secrets` module), configurable length and character sets |
 | Strength meter | Live strength bar with entropy estimate and improvement tips |
-| Security check | Reports weak and reused passwords across the vault |
+| Reports | Summary tiles and lists of weak and reused passwords; click to jump to the item |
 | Reuse warning | Warns before saving a password already used on another site |
 | Brute-force protection | After 3 wrong attempts unlock is blocked, delay doubles each time (5s, 10s, 20s…); the lockout survives restarting the app |
 | Auto-lock | Vault locks after 5 minutes of inactivity; key and data are cleared from memory |
@@ -102,17 +106,17 @@ environment variable to store it somewhere else.
 python -m unittest -v
 ```
 
-26 tests cover encryption round-trips, wrong-password rejection, tamper detection,
+29 tests cover encryption round-trips, wrong-password rejection, tamper detection,
 no plaintext on disk, nonce freshness, editing/deleting/searching, master password change
 (including a failed save), locking, the weak/reused report, the password generator, the
 strength checker, the login lockout (including surviving a restart) and encrypted
-export/import (round-trip, wrong password, tampering, duplicate skipping).
+export/import (round-trip, wrong password, tampering, duplicate skipping) and favorites.
 
 ## Project structure
 
 ```
 ShieldPassVault/
-├── app.py            # Tkinter GUI: login, vault, generator, security check, settings, backup
+├── app.py            # Tkinter GUI: unlock, vault, generator, reports, settings, backup
 ├── vault_core.py     # Security core: scrypt, AES-GCM, vault storage, backup, generator, strength checker
 ├── test_vault.py     # Unit tests for the security core
 ├── requirements.txt
@@ -124,11 +128,13 @@ so it can be tested and reviewed on its own.
 
 ## Screenshots
 
-| Setup | Add entry |
+| Create vault | Unlock |
 |---|---|
-| ![Setup](docs/screenshots/setup_filled.png) | ![Add entry](docs/screenshots/add_dialog.png) |
-| **Password generator** | **Security check** |
-| ![Generator](docs/screenshots/generator.png) | ![Security check](docs/screenshots/security_check.png) |
+| ![Create vault](docs/screenshots/setup.png) | ![Unlock](docs/screenshots/unlock.png) |
+| **Edit item** | **Password generator** |
+| ![Edit item](docs/screenshots/item_dialog.png) | ![Generator](docs/screenshots/generator.png) |
+| **Reports** | **Settings** |
+| ![Reports](docs/screenshots/reports.png) | ![Settings](docs/screenshots/settings.png) |
 
 ## Limitations and possible improvements
 

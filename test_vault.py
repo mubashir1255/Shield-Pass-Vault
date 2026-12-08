@@ -103,6 +103,22 @@ class VaultTests(unittest.TestCase):
         v.add("Y", "u", "pw-Def456!")
         self.assertEqual(len(Vault.open(self.path, MASTER).entries), 2)
 
+    def test_favorite_saved_and_toggled(self):
+        v = Vault.create(self.path, MASTER)
+        e = v.add("GitHub", "ali", "s3cret!Pass", favorite=True)
+        self.assertTrue(Vault.open(self.path, MASTER).get(e.id).favorite)
+        v.update(e.id, favorite=False)
+        self.assertFalse(Vault.open(self.path, MASTER).get(e.id).favorite)
+
+    def test_old_entries_without_favorite_still_open(self):
+        v = Vault.create(self.path, MASTER)
+        e = v.add("GitHub", "ali", "s3cret!Pass")
+        # Simulate a vault written before favorites existed.
+        from vault_core import Entry
+        from dataclasses import asdict
+        old = asdict(e); del old["favorite"]
+        self.assertFalse(Entry(**old).favorite)
+
     def test_lock_clears_data(self):
         v = Vault.create(self.path, MASTER)
         v.add("X", "u", "pw-Abc123!")
@@ -193,6 +209,12 @@ class BackupTests(unittest.TestCase):
         self.assertEqual(len(reopened.entries), 3)
         # Importing the same backup again adds nothing.
         self.assertEqual(other.import_entries(read_backup(self.backup, BACKUP_PW)), (0, 2))
+
+    def test_backup_keeps_favorites(self):
+        self.vault.update(self.vault.entries[0].id, favorite=True)
+        self.vault.export_backup(self.backup, BACKUP_PW)
+        favs = [e.site for e in read_backup(self.backup, BACKUP_PW) if e.favorite]
+        self.assertEqual(favs, [self.vault.entries[0].site])
 
     def test_import_into_same_vault_gives_unique_ids(self):
         self.vault.export_backup(self.backup, BACKUP_PW)
