@@ -36,7 +36,7 @@ jobs:
       - name: Check the code matches the release tag
         if: github.event_name == 'workflow_dispatch'
         run: |
-          git diff --quiet "$env:TAG" HEAD -- app.py vault_core.py requirements.txt assets/logo_256.png assets/logo_64.png assets/logo_white_32.png assets/logo_faded_48.png
+          git diff --quiet "$env:TAG" HEAD -- '*.py' requirements.txt assets
           if ($LASTEXITCODE -ne 0) { throw "The app code differs from $env:TAG; publish a new release instead." }
 
       - uses: actions/setup-python@v7
@@ -64,11 +64,11 @@ jobs:
             --add-data "assets;assets" app.py
 
       - name: Smoke test
-        # A windowed .exe has no console, so check its exit code: --version only
-        # succeeds if Python, Tk and the cryptography library all loaded.
+        # A windowed .exe has no console, so check its exit code: --self-test only
+        # succeeds if Python, Tk, cryptography, the QR reader and the word list loaded.
         run: |
-          $p = Start-Process -FilePath dist\ShieldPassVault.exe -ArgumentList "--version" -Wait -PassThru
-          if ($p.ExitCode -ne 0) { throw "ShieldPassVault.exe --version exited with $($p.ExitCode)" }
+          $p = Start-Process -FilePath dist\ShieldPassVault.exe -ArgumentList "--self-test" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "ShieldPassVault.exe --self-test exited with $($p.ExitCode)" }
 
       - name: Name the file and its checksum
         run: |

@@ -22,10 +22,11 @@
       <li>AES-256-GCM encryption with a scrypt-derived key; the master password is never stored</li>
       <li>Logins, cards, identities and secure notes, sorted into folders, with custom fields</li>
       <li>A trash to restore deleted items, and a history of each login's earlier passwords</li>
-      <li>Built-in authenticator that shows your 2FA codes with a live countdown</li>
-      <li>Password generator, strength meter and reports on weak and reused passwords</li>
+      <li>Built-in authenticator that shows your 2FA codes with a live countdown, with keys scanned from QR code screenshots</li>
+      <li>Password, passphrase and username generators, a strength meter and reports on weak and reused passwords</li>
+      <li>Import from Bitwarden, Chrome, Edge, Firefox, LastPass and other apps</li>
       <li>Encrypted backups to move your vault to another computer</li>
-      <li>Auto-lock, clipboard clearing and growing delays after wrong passwords</li>
+      <li>Auto-lock and clipboard clearing with times you choose, and growing delays after wrong passwords</li>
     </ul>
   </description>
 
@@ -75,12 +76,7 @@
   <releases>
     <release version="1.1.0" date="2026-12-08">
       <description>
-        <p>New item types (cards, identities and secure notes), folders, a trash with restore, custom fields, password history, and an explanation of authenticator keys in the app.</p>
-      </description>
-    </release>
-    <release version="1.0.1" date="2026-12-08">
-      <description>
-        <p>A clearer app icon that looks right on light and dark themes and in software stores, plus store information for the app.</p>
+        <p>New item types (cards, identities and secure notes), folders, a trash with restore, custom fields and password history. Passphrase and username generators, import from other password managers, scanning authenticator QR codes, clone, more keyboard shortcuts, and settings for auto-lock and clipboard times. Clearer app icon and store information.</p>
       </description>
     </release>
     <release version="1.0.0" date="2026-12-08">

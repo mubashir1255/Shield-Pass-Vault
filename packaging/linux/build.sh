@@ -4,8 +4,8 @@
 #   - ShieldPassVault-<version>-linux-<machine> portable single-file program
 #
 # Usage:  packaging/linux/build.sh [output-dir]      (default: ./dist)
-# Needs a Python with pyinstaller and cryptography installed; set PYTHON to use a
-# specific one, e.g.  PYTHON=.venv/bin/python packaging/linux/build.sh ~/Downloads
+# Needs a Python with pyinstaller and requirements.txt installed; set PYTHON to use
+# a specific one, e.g.  PYTHON=.venv/bin/python packaging/linux/build.sh ~/Downloads
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -23,6 +23,9 @@ common=(--noconfirm --clean --log-level WARN --name shield-passvault
         --workpath "$BUILD/work" --specpath "$BUILD")
 "$PY" -m PyInstaller "${common[@]}" --onedir  --distpath "$BUILD/onedir"  "$ROOT/app.py"
 "$PY" -m PyInstaller "${common[@]}" --onefile --distpath "$BUILD/onefile" "$ROOT/app.py"
+# Both builds must load every bundled part (crypto, QR reader, word list, logo).
+"$BUILD/onedir/shield-passvault/shield-passvault" --self-test
+"$BUILD/onefile/shield-passvault" --self-test
 
 # ---- .deb package -------------------------------------------------------
 PKG="$BUILD/deb"
