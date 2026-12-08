@@ -8,7 +8,7 @@ import unittest
 from unittest import mock
 
 from vault_core import (Vault, VaultError, WrongPasswordError, LoginGuard,
-                        generate_password, check_strength, SYMBOLS)
+                        generate_password, check_strength, read_backup, SYMBOLS)
 
 MASTER = "Correct-Horse-42!"
 
@@ -120,6 +120,88 @@ class VaultTests(unittest.TestCase):
         r = v.health_report()
         self.assertEqual([e.site for e in r["weak"]], ["A"])
         self.assertEqual(len(r["reused"]), 1)
+
+
+BACKUP_PW = "Backup-Pass-77?"
+
+
+class BackupTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.dir.name, "vault.json")
+        self.backup = os.path.join(self.dir.name, "backup.spvault")
+        self.vault = Vault.create(self.path, MASTER)
+        self.vault.add("GitHub", "ali", "s3cret!Pass", "https://github.com", "work")
+        self.vault.add("Email", "ali@example.com", "Mail-Pass-9!")
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def test_export_read_roundtrip(self):
+        self.vault.export_backup(self.backup, BACKUP_PW)
+        entries = read_backup(self.backup, BACKUP_PW)
+        self.assertEqual(sorted(e.site for e in entries), ["Email", "GitHub"])
+        gh = next(e for e in entries if e.site == "GitHub")
+        self.assertEqual((gh.username, gh.password, gh.url, gh.notes),
+                         ("ali", "s3cret!Pass", "https://github.com", "work"))
+
+    def test_backup_contains_no_plaintext(self):
+        self.vault.export_backup(self.backup, BACKUP_PW)
+        with open(self.backup, encoding="utf-8") as fh:
+            raw = fh.read()
+        for secret in ("GitHub", "ali", "s3cret!Pass", "Mail-Pass-9!"):
+            self.assertNotIn(secret, raw)
+
+    def test_backup_wrong_password_and_tampering(self):
+        self.vault.export_backup(self.backup, BACKUP_PW)
+        with self.assertRaises(WrongPasswordError):
+            read_backup(self.backup, MASTER)
+        data = read_json(self.backup)
+        ct = bytearray(base64.b64decode(data["ciphertext"]))
+        ct[0] ^= 1
+        data["ciphertext"] = base64.b64encode(bytes(ct)).decode()
+        write_json(self.backup, data)
+        with self.assertRaises(WrongPasswordError):
+            read_backup(self.backup, BACKUP_PW)
+
+    def test_short_backup_password_rejected(self):
+        with self.assertRaises(VaultError):
+            self.vault.export_backup(self.backup, "short")
+        self.assertFalse(os.path.exists(self.backup))
+
+    def test_vault_file_is_not_a_backup(self):
+        with self.assertRaises(VaultError):
+            read_backup(self.path, MASTER)
+
+    def test_garbage_file_rejected(self):
+        with open(self.backup, "w") as fh:
+            fh.write("hello")
+        with self.assertRaises(VaultError):
+            read_backup(self.backup, BACKUP_PW)
+
+    def test_import_merges_and_skips_duplicates(self):
+        self.vault.export_backup(self.backup, BACKUP_PW)
+        other_path = os.path.join(self.dir.name, "other.json")
+        other = Vault.create(other_path, "Other-Master-1!")
+        other.add("GitHub", "ali", "s3cret!Pass", "https://github.com", "work")  # duplicate
+        other.add("Bank", "ali", "Bank-Pass-3$")
+        added, skipped = other.import_entries(read_backup(self.backup, BACKUP_PW))
+        self.assertEqual((added, skipped), (1, 1))
+        self.assertEqual(sorted(e.site for e in other.entries), ["Bank", "Email", "GitHub"])
+        # Imported entries are saved to disk under the other vault's own key.
+        reopened = Vault.open(other_path, "Other-Master-1!")
+        self.assertEqual(len(reopened.entries), 3)
+        # Importing the same backup again adds nothing.
+        self.assertEqual(other.import_entries(read_backup(self.backup, BACKUP_PW)), (0, 2))
+
+    def test_import_into_same_vault_gives_unique_ids(self):
+        self.vault.export_backup(self.backup, BACKUP_PW)
+        entries = read_backup(self.backup, BACKUP_PW)
+        entries[0].password = "Changed-Pass-1!"  # same id, different content
+        added, _ = self.vault.import_entries(entries)
+        self.assertEqual(added, 1)
+        ids = [e.id for e in self.vault.entries]
+        self.assertEqual(len(ids), len(set(ids)))
 
 
 class GeneratorAndStrengthTests(unittest.TestCase):

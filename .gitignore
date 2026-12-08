@@ -5,3 +5,5 @@ venv/
 # never commit a real vault
 vault.json
 .vault-*.tmp
+# backups contain your passwords (encrypted)
+*.spvault

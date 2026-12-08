@@ -10,10 +10,12 @@ import os
 import sys
 import time
 import tkinter as tk
-from tkinter import ttk, messagebox
+from datetime import date
+from tkinter import ttk, messagebox, filedialog
 
 from vault_core import (Vault, VaultError, WrongPasswordError, LoginGuard,
-                        generate_password, check_strength, MIN_MASTER_LENGTH)
+                        generate_password, check_strength, read_backup,
+                        MIN_MASTER_LENGTH, BACKUP_EXTENSION)
 
 APP_NAME = "Shield PassVault"
 DATA_DIR = os.environ.get("SHIELD_VAULT_DIR",
@@ -483,7 +485,11 @@ class ShieldPassVaultApp(tk.Tk):
     # ---- settings tab ---------------------------------------------------
 
     def _build_settings_tab(self, parent):
-        tab = ttk.Frame(parent, style="Panel.TFrame", padding=20)
+        outer = ttk.Frame(parent, style="Panel.TFrame", padding=20)
+        outer.columnconfigure(0, weight=1, uniform="settings")
+        outer.columnconfigure(1, weight=1, uniform="settings")
+        tab = ttk.Frame(outer, style="Panel.TFrame")
+        tab.grid(row=0, column=0, sticky="nsew", padx=(0, 20))
         ttk.Label(tab, text="Change master password", font=("Segoe UI", 12, "bold")).pack(anchor="w")
         ttk.Label(tab, text="Current master password").pack(anchor="w", pady=(10, 2))
         old = PasswordField(tab)
@@ -516,12 +522,129 @@ class ShieldPassVaultApp(tk.Tk):
         ttk.Button(tab, text="Change master password", style="Accent.TButton",
                    command=change).pack(anchor="w")
 
-        ttk.Label(tab, text=(f"\nSecurity: AES-256-GCM encryption, scrypt key derivation "
+        backup = ttk.Frame(outer, style="Panel.TFrame")
+        backup.grid(row=0, column=1, sticky="nsew")
+        ttk.Label(backup, text="Encrypted backup", font=("Segoe UI", 12, "bold")).pack(anchor="w")
+        ttk.Label(backup, text=("Export all entries to a file protected by its own password, "
+                                "for example to move them to another computer. Importing "
+                                "adds a backup's entries to this vault and skips any that "
+                                "are already in it."),
+                  style="Muted.TLabel", wraplength=360, justify="left").pack(anchor="w", pady=(10, 10))
+        backup_btns = ttk.Frame(backup, style="Panel.TFrame")
+        backup_btns.pack(anchor="w")
+        ttk.Button(backup_btns, text="Export backup...", command=self.export_backup).pack(side="left")
+        ttk.Button(backup_btns, text="Import backup...", command=self.import_backup).pack(
+            side="left", padx=6)
+
+        ttk.Label(outer, text=(f"\nSecurity: AES-256-GCM encryption, scrypt key derivation "
                              f"(N=2^15, r=8, p=1), auto-lock after {AUTO_LOCK_SECONDS // 60} min, "
                              f"clipboard cleared after {CLIPBOARD_CLEAR_SECONDS}s.\n"
                              f"Vault file: {VAULT_PATH}"),
-                  style="Muted.TLabel", wraplength=700, justify="left").pack(anchor="w", pady=(16, 0))
-        return tab
+                  style="Muted.TLabel", wraplength=800, justify="left").grid(
+            row=1, column=0, columnspan=2, sticky="w", pady=(16, 0))
+        return outer
+
+    # ---- encrypted backup -----------------------------------------------
+
+    _BACKUP_FILETYPES = [("Shield PassVault backup", f"*{BACKUP_EXTENSION}"), ("All files", "*")]
+
+    def export_backup(self):
+        path = filedialog.asksaveasfilename(
+            parent=self, title="Export encrypted backup",
+            defaultextension=BACKUP_EXTENSION, filetypes=self._BACKUP_FILETYPES,
+            initialfile=f"shieldpassvault-backup-{date.today().isoformat()}{BACKUP_EXTENSION}")
+        if not path:
+            return
+
+        def do_export(password, confirm, err, dlg):
+            if password != confirm:
+                err.configure(text="Passwords do not match")
+                return
+            if check_strength(password).score < 2:
+                err.configure(text="Backup password is too weak")
+                return
+            try:
+                self._busy(lambda: self.vault.export_backup(path, password))
+            except (VaultError, OSError) as exc:
+                err.configure(text=str(exc))
+                return
+            dlg.destroy()
+            self.set_status(f"Exported {len(self.vault.entries)} entries to {path}")
+            messagebox.showinfo(APP_NAME, f"Backup saved to:\n{path}\n\n"
+                                "Keep the backup password safe: without it the backup "
+                                "cannot be opened.", parent=self)
+
+        self._backup_password_dialog("Export backup", "Choose a password for this backup",
+                                     confirm=True, on_ok=do_export)
+
+    def import_backup(self):
+        path = filedialog.askopenfilename(parent=self, title="Import encrypted backup",
+                                          filetypes=self._BACKUP_FILETYPES)
+        if not path:
+            return
+
+        def do_import(password, _confirm, err, dlg):
+            try:
+                entries = self._busy(lambda: read_backup(path, password))
+                added, skipped = self.vault.import_entries(entries)
+            except WrongPasswordError:
+                err.configure(text="Wrong backup password, or the file was modified.")
+                return
+            except (VaultError, OSError) as exc:
+                err.configure(text=str(exc))
+                return
+            dlg.destroy()
+            self.refresh_list()
+            self._refresh_health()
+            msg = f"Imported {added} entr{'y' if added == 1 else 'ies'}"
+            if skipped:
+                msg += f", skipped {skipped} already in the vault"
+            self.set_status(msg)
+            messagebox.showinfo(APP_NAME, msg + ".", parent=self)
+
+        self._backup_password_dialog("Import backup", "Password of this backup",
+                                     confirm=False, on_ok=do_import)
+
+    def _backup_password_dialog(self, title, prompt, confirm, on_ok):
+        dlg = tk.Toplevel(self)
+        dlg.title(title)
+        dlg.configure(bg=PANEL)
+        dlg.transient(self)
+        dlg.resizable(False, False)
+        body = ttk.Frame(dlg, style="Panel.TFrame", padding=20)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text=prompt).pack(anchor="w", pady=(0, 2))
+        pw = PasswordField(body, show_strength=confirm)
+        pw.pack(anchor="w", fill="x")
+        conf = None
+        if confirm:
+            ttk.Label(body, text="Confirm password").pack(anchor="w", pady=(10, 2))
+            conf = PasswordField(body)
+            conf.pack(anchor="w", fill="x")
+        err = ttk.Label(body, text="", style="Error.TLabel", wraplength=340)
+        err.pack(anchor="w", pady=6)
+
+        def ok(_event=None):
+            err.configure(text="")
+            on_ok(pw.get(), conf.get() if conf else None, err, dlg)
+
+        btns = ttk.Frame(body, style="Panel.TFrame")
+        btns.pack(anchor="e")
+        ttk.Button(btns, text="Cancel", command=dlg.destroy).pack(side="right")
+        ttk.Button(btns, text="OK", style="Accent.TButton", command=ok).pack(side="right", padx=6)
+        dlg.bind("<Return>", ok)
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+        dlg.grab_set()
+        pw.focus()
+
+    def _busy(self, func):
+        """Run a slow call (scrypt) with a busy cursor."""
+        self.config(cursor="watch")
+        self.update_idletasks()
+        try:
+            return func()
+        finally:
+            self.config(cursor="")
 
     # ---- clipboard, status, locking -----------------------------------
 

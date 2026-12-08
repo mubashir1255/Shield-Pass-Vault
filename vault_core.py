@@ -48,6 +48,9 @@ SCRYPT_P = 1
 
 MIN_MASTER_LENGTH = 8
 
+BACKUP_TYPE = "shieldpassvault-backup"
+BACKUP_EXTENSION = ".spvault"
+
 
 class VaultError(Exception):
     """Base error for vault problems."""
@@ -323,6 +326,57 @@ class Vault:
         self.save()
         return entry
 
+    # ---- encrypted backup ----------------------------------------------
+
+    def export_backup(self, path: str, password: str) -> None:
+        """Write all entries to an encrypted backup file protected by `password`.
+
+        The backup uses its own random salt and key, so it can be moved to
+        another computer and imported into any vault.
+        """
+        self._require_unlocked()
+        if len(password) < MIN_MASTER_LENGTH:
+            raise VaultError(f"Backup password must be at least {MIN_MASTER_LENGTH} characters")
+        salt = os.urandom(SALT_SIZE)
+        params = {"n": SCRYPT_N, "r": SCRYPT_R, "p": SCRYPT_P}
+        key = derive_key(password, salt, **params)
+        plaintext = json.dumps([asdict(e) for e in self.entries]).encode("utf-8")
+        nonce, ciphertext = encrypt(key, plaintext, BACKUP_AAD)
+        doc = {
+            "type": BACKUP_TYPE,
+            "version": VAULT_VERSION,
+            "kdf_name": "scrypt",
+            "kdf": params,
+            "cipher": "AES-256-GCM",
+            "salt": _b64e(salt),
+            "nonce": _b64e(nonce),
+            "ciphertext": _b64e(ciphertext),
+        }
+        _atomic_write_json(path, doc, indent=2)
+
+    def import_entries(self, entries: list[Entry]) -> tuple[int, int]:
+        """Merge entries into the vault. Entries whose site, username,
+        password, URL and notes all match an existing entry are skipped.
+        Returns (added, skipped)."""
+        self._require_unlocked()
+        seen = {_entry_fingerprint(e) for e in self.entries}
+        ids = {e.id for e in self.entries}
+        added = skipped = 0
+        for entry in entries:
+            fp = _entry_fingerprint(entry)
+            if fp in seen:
+                skipped += 1
+                continue
+            if entry.id in ids:
+                entry.id = uuid.uuid4().hex
+            self.entries.append(entry)
+            seen.add(fp)
+            ids.add(entry.id)
+            added += 1
+        if added:
+            self.save()
+        return added, skipped
+
     def update(self, entry_id: str, **changes) -> Entry:
         self._require_unlocked()
         entry = self.get(entry_id)
@@ -395,6 +449,55 @@ class Vault:
     def _require_unlocked(self) -> None:
         if self._key is None:
             raise VaultError("Vault is locked")
+
+
+BACKUP_AAD = b"ShieldPassVault-backup-v1"  # differs from the vault's AAD
+
+
+def _entry_fingerprint(e: Entry) -> tuple:
+    return (e.site.strip().lower(), e.username.strip().lower(), e.password,
+            e.url.strip(), e.notes)
+
+
+def read_backup(path: str, password: str) -> list[Entry]:
+    """Decrypt a backup made by Vault.export_backup and return its entries.
+
+    Raises WrongPasswordError for a wrong password or a modified file, and
+    VaultError if the file is not a Shield PassVault backup.
+    """
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict) or data.get("type") != BACKUP_TYPE:
+            raise VaultError("This is not a Shield PassVault backup file")
+        if data.get("version") != VAULT_VERSION:
+            raise VaultError("Unsupported backup version")
+        salt = _b64d(data["salt"])
+        params = data["kdf"]
+        n, r, p = int(params["n"]), int(params["r"]), int(params["p"])
+        nonce = _b64d(data["nonce"])
+        ciphertext = _b64d(data["ciphertext"])
+    except VaultError:
+        raise
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise VaultError(f"Backup file is missing or corrupted: {exc}") from exc
+    # Refuse KDF settings far beyond ours: a crafted file could otherwise
+    # make the app use gigabytes of RAM.
+    if not (2 <= n <= 2 ** 20 and 1 <= r <= 16 and 1 <= p <= 4):
+        raise VaultError("Backup file has unsupported key derivation settings")
+
+    key = derive_key(password, salt, n, r, p)
+    plaintext = decrypt(key, nonce, ciphertext, BACKUP_AAD)
+    try:
+        items = json.loads(plaintext.decode("utf-8"))
+        entries = [Entry(**item) for item in items]
+        for e in entries:
+            if not all(isinstance(getattr(e, f), str)
+                       for f in ("site", "username", "password", "url", "notes", "id")):
+                raise TypeError("bad field type")
+    except (ValueError, TypeError) as exc:
+        raise VaultError(f"Backup contents are invalid: {exc}") from exc
+    return entries
 
 
 class LoginGuard:

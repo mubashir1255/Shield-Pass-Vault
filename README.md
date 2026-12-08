@@ -23,6 +23,7 @@ single master password using **scrypt**. The master password itself is never sto
 | Clipboard protection | Copied passwords are wiped from the clipboard after 20 seconds |
 | Safe saving | Atomic writes (no corrupted vault on crash), file permissions set to owner-only |
 | Change master password | Re-encrypts the vault with a new salt and key; if saving fails, the old password keeps working |
+| Encrypted export / import | Back up all entries to a `.spvault` file with its own password, and import it on any computer; duplicates are skipped |
 
 ## How the security works
 
@@ -60,6 +61,23 @@ Example vault file:
 }
 ```
 
+## Encrypted backup (export / import)
+
+In **Settings → Encrypted backup**:
+
+- **Export backup…** writes every entry to a `.spvault` file. You choose a separate
+  password for it (it must pass the same strength check as the master password). The file
+  is encrypted exactly like the vault: scrypt with its own random salt, then AES-256-GCM.
+  It contains no plaintext.
+- **Import backup…** asks for the backup's password and adds its entries to the open vault.
+  Entries that are already in the vault (same site, username, password, URL and notes)
+  are skipped, so importing the same backup twice is safe. Imported entries are
+  re-encrypted under your vault's own master password.
+
+A backup file is marked as a backup and uses different authenticated data from the vault,
+so a vault file cannot be imported as a backup or the other way round. Backups whose key
+derivation settings would use an unreasonable amount of memory are refused.
+
 ## Installation and running
 
 Requires **Python 3.9+** with Tkinter (included with the python.org installer on Windows and macOS).
@@ -84,17 +102,18 @@ environment variable to store it somewhere else.
 python -m unittest -v
 ```
 
-18 tests cover encryption round-trips, wrong-password rejection, tamper detection,
+26 tests cover encryption round-trips, wrong-password rejection, tamper detection,
 no plaintext on disk, nonce freshness, editing/deleting/searching, master password change
 (including a failed save), locking, the weak/reused report, the password generator, the
-strength checker and the login lockout (including surviving a restart).
+strength checker, the login lockout (including surviving a restart) and encrypted
+export/import (round-trip, wrong password, tampering, duplicate skipping).
 
 ## Project structure
 
 ```
 ShieldPassVault/
-├── app.py            # Tkinter GUI: login, vault, generator, security check, settings
-├── vault_core.py     # Security core: scrypt, AES-GCM, vault storage, generator, strength checker
+├── app.py            # Tkinter GUI: login, vault, generator, security check, settings, backup
+├── vault_core.py     # Security core: scrypt, AES-GCM, vault storage, backup, generator, strength checker
 ├── test_vault.py     # Unit tests for the security core
 ├── requirements.txt
 └── docs/screenshots/
@@ -119,5 +138,5 @@ so it can be tested and reviewed on its own.
   guessing through the app. Someone with a copy of `vault.json` can skip it; against
   them, the slow scrypt key derivation is what protects the vault.
 - Single-user, single-device: no sync or cloud backup.
-- Possible extensions: encrypted export/import, two-factor unlock (TOTP), breach check
+- Possible extensions: two-factor unlock (TOTP), breach check
   against the Have I Been Pwned k-anonymity API, browser autofill.
