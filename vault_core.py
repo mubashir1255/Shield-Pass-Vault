@@ -161,6 +161,81 @@ def generate_password(length: int = 16, upper: bool = True, lower: bool = True,
     return "".join(chars)
 
 
+WORDLIST_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets",
+                             "eff_large_wordlist.txt")
+_WORDS: list[str] = []
+
+
+def wordlist() -> list[str]:
+    """The EFF large word list: 7776 easy-to-type words (12.9 bits each)."""
+    if not _WORDS:
+        try:
+            with open(WORDLIST_PATH, encoding="utf-8") as fh:
+                words = [w.strip() for w in fh if w.strip()]
+        except OSError as exc:
+            raise VaultError(f"The word list is missing: {exc}") from exc
+        if len(set(words)) < 7000:
+            raise VaultError("The word list is damaged")
+        _WORDS.extend(words)
+    return _WORDS
+
+
+def generate_passphrase(words: int = 5, separator: str = "-", capitalize: bool = True,
+                        include_number: bool = True) -> str:
+    """Random words from the EFF list, e.g. Gravity-Unshaved-Cubicle7-Rosy-Snore.
+
+    Each word adds about 12.9 bits; 5 words is about 64 bits, 6 is about 77."""
+    if not 3 <= words <= 20:
+        raise ValueError("Use 3 to 20 words")
+    if len(separator) > 3:
+        raise ValueError("The separator can be at most 3 characters")
+    pool = wordlist()
+    chosen = [secrets.choice(pool) for _ in range(words)]
+    if capitalize:
+        chosen = [w.capitalize() for w in chosen]
+    if include_number:
+        i = secrets.randbelow(words)
+        chosen[i] += str(secrets.randbelow(10))
+    return separator.join(chosen)
+
+
+def passphrase_entropy(words: int, include_number: bool = True) -> float:
+    bits = words * math.log2(len(wordlist()))
+    if include_number:
+        bits += math.log2(10 * words)  # which word gets the digit, and the digit
+    return round(bits, 1)
+
+
+USERNAME_KINDS = ("word", "plus", "catchall")
+
+
+def generate_username(kind: str = "word", email: str = "", domain: str = "",
+                      include_number: bool = True) -> str:
+    """Make a username.
+
+    word:     a random word, e.g. "lumpy.walrus42"
+    plus:     a plus-addressed email, e.g. ali+k3x9q2@gmail.com (needs `email`)
+    catchall: a random address at your own domain (needs `domain`)
+    """
+    tag = "".join(secrets.choice(string.ascii_lowercase + string.digits) for _ in range(8))
+    if kind == "word":
+        pool = wordlist()
+        name = f"{secrets.choice(pool)}.{secrets.choice(pool)}".replace("-", "")
+        return name + (str(secrets.randbelow(100)).zfill(2) if include_number else "")
+    if kind == "plus":
+        email = email.strip()
+        local, at, host = email.partition("@")
+        if not local or not at or "." not in host or " " in email:
+            raise ValueError("Enter your email address, like name@gmail.com")
+        return f"{local.split('+')[0]}+{tag}@{host}"
+    if kind == "catchall":
+        domain = domain.strip().lstrip("@")
+        if "." not in domain or " " in domain or "@" in domain:
+            raise ValueError("Enter your domain, like example.com")
+        return f"{tag}@{domain}"
+    raise ValueError(f"Unknown username type: {kind}")
+
+
 COMMON_PASSWORDS = {
     "password", "123456", "12345678", "123456789", "qwerty", "abc123",
     "password1", "111111", "123123", "admin", "letmein", "welcome",
@@ -370,6 +445,26 @@ PASSWORD_HISTORY_SIZE = 5     # how many old passwords a login keeps
 TRASH_DAYS = 30               # items in the trash are removed after this
 MAX_FOLDER_NAME = 60
 
+# Preferences kept inside the encrypted vault (so they cannot be changed
+# without the master password). 0 means "never".
+DEFAULT_SETTINGS = {"auto_lock_minutes": 5, "clipboard_seconds": 20,
+                    "lock_on_minimize": False}
+AUTO_LOCK_CHOICES = (1, 2, 5, 15, 30, 60, 240, 0)
+CLIPBOARD_CHOICES = (10, 20, 30, 60, 120, 0)
+
+
+def _clean_settings(value) -> dict:
+    out = dict(DEFAULT_SETTINGS)
+    if not isinstance(value, dict):
+        return out
+    if value.get("auto_lock_minutes") in AUTO_LOCK_CHOICES:
+        out["auto_lock_minutes"] = value["auto_lock_minutes"]
+    if value.get("clipboard_seconds") in CLIPBOARD_CHOICES:
+        out["clipboard_seconds"] = value["clipboard_seconds"]
+    if isinstance(value.get("lock_on_minimize"), bool):
+        out["lock_on_minimize"] = value["lock_on_minimize"]
+    return out
+
 
 @dataclass
 class Entry:
@@ -501,19 +596,20 @@ def _check_entry(e: Entry) -> Entry:
     return e
 
 
-def _entries_from_plaintext(plaintext: bytes) -> tuple[list[Entry], list[str]]:
+def _entries_from_plaintext(plaintext: bytes) -> tuple[list[Entry], list[str], dict]:
     """Decode a vault/backup payload: a list of entries (version 1.0) or
-    {"entries": [...], "folders": [...]} (1.1 and later)."""
+    {"entries": [...], "folders": [...], "settings": {...}} (1.1 and later)."""
     data = json.loads(plaintext.decode("utf-8"))
     if isinstance(data, list):
-        items, folders = data, []
+        items, folders, settings = data, [], {}
     elif isinstance(data, dict):
         items, folders = data.get("entries", []), data.get("folders", [])
+        settings = data.get("settings", {})
     else:
         raise TypeError("bad vault contents")
     if not isinstance(items, list) or not isinstance(folders, list):
         raise TypeError("bad vault contents")
-    return [Entry(**item) for item in items], folders
+    return [Entry(**item) for item in items], folders, _clean_settings(settings)
 
 
 class Vault:
@@ -522,12 +618,14 @@ class Vault:
     AAD = b"ShieldPassVault-v1"  # bound to the ciphertext, authenticated by GCM
 
     def __init__(self, path: str, key: bytes, salt: bytes, kdf_params: dict,
-                 entries: list[Entry], folders: list[str] | None = None):
+                 entries: list[Entry], folders: list[str] | None = None,
+                 settings: dict | None = None):
         self.path = path
         self._key: bytes | None = key
         self._salt = salt
         self._kdf = kdf_params
         self.entries = entries          # every item, including those in the trash
+        self.settings = _clean_settings(settings)
         self.folders: list[str] = []
         for name in list(folders or []) + [e.folder for e in entries]:
             if name and name not in self.folders:
@@ -569,11 +667,11 @@ class Vault:
         key = derive_key(master_password, salt, params["n"], params["r"], params["p"])
         plaintext = decrypt(key, nonce, ciphertext, cls.AAD)
         try:
-            entries, folders = _entries_from_plaintext(plaintext)
+            entries, folders, settings = _entries_from_plaintext(plaintext)
             folders = [_clean_folder(f) for f in folders]
         except (ValueError, TypeError, VaultError) as exc:
             raise VaultError(f"Vault contents are invalid: {exc}") from exc
-        vault = cls(path, key, salt, params, entries, folders)
+        vault = cls(path, key, salt, params, entries, folders, settings)
         if vault.purge_trash():
             vault.save()
         return vault
@@ -584,9 +682,22 @@ class Vault:
         self._require_unlocked()
         self._write(self._key, self._salt)
 
-    def _payload(self, entries: list[Entry]) -> bytes:
-        return json.dumps({"entries": [asdict(e) for e in entries],
-                           "folders": self.folders}).encode("utf-8")
+    def _payload(self, entries: list[Entry], settings: bool = True) -> bytes:
+        doc = {"entries": [asdict(e) for e in entries], "folders": self.folders}
+        if settings:
+            doc["settings"] = self.settings
+        return json.dumps(doc).encode("utf-8")
+
+    def update_settings(self, **changes) -> None:
+        self._require_unlocked()
+        for k, v in changes.items():
+            if k not in DEFAULT_SETTINGS:
+                raise VaultError(f"Unknown setting: {k}")
+        new = dict(self.settings, **changes)
+        if _clean_settings(new) != new:
+            raise VaultError("Invalid setting value")
+        self.settings = new
+        self.save()
 
     def _write(self, key: bytes, salt: bytes) -> None:
         """Encrypt the entries with the given key and atomically replace the file."""
@@ -809,7 +920,7 @@ class Vault:
         salt = os.urandom(SALT_SIZE)
         params = {"n": SCRYPT_N, "r": SCRYPT_R, "p": SCRYPT_P}
         key = derive_key(password, salt, **params)
-        nonce, ciphertext = encrypt(key, self._payload(self.active()), BACKUP_AAD)
+        nonce, ciphertext = encrypt(key, self._payload(self.active(), settings=False), BACKUP_AAD)
         doc = {
             "type": BACKUP_TYPE,
             "version": VAULT_VERSION,
@@ -822,17 +933,23 @@ class Vault:
         }
         _atomic_write_json(path, doc, indent=2)
 
-    def import_entries(self, entries: list[Entry]) -> tuple[int, int]:
+    def import_entries(self, entries: list[Entry],
+                       match_logins: bool = False) -> tuple[int, int]:
         """Merge entries into the vault. Items identical to one already in the
-        vault (outside the trash) are skipped. Folders they use are created.
-        Returns (added, skipped)."""
+        vault (outside the trash) are skipped. With match_logins (used for
+        imports from other apps, which name items differently, e.g.
+        "github.com" for "GitHub"), logins with the same website, username and
+        password as one already there are skipped too. Folders the items use
+        are created. Returns (added, skipped)."""
         self._require_unlocked()
+        key_of = _login_key if match_logins else (lambda _e: None)
         seen = {_entry_fingerprint(e) for e in self.active()}
+        seen |= {k for k in map(key_of, self.active()) if k}
         ids = {e.id for e in self.entries}
         added = skipped = 0
         for entry in entries:
-            fp = _entry_fingerprint(entry)
-            if fp in seen:
+            fp, key = _entry_fingerprint(entry), key_of(entry)
+            if fp in seen or (key and key in seen):
                 skipped += 1
                 continue
             if entry.id in ids:
@@ -844,6 +961,8 @@ class Vault:
                     self.folders.append(entry.folder)
             self.entries.append(entry)
             seen.add(fp)
+            if key:
+                seen.add(key)
             ids.add(entry.id)
             added += 1
         if added:
@@ -883,6 +1002,7 @@ class Vault:
         self._key = None
         self.entries = []
         self.folders = []
+        self.settings = dict(DEFAULT_SETTINGS)
 
     @property
     def locked(self) -> bool:
@@ -915,6 +1035,20 @@ def _normalise_totp(text: str) -> str:
     if not text or not text.strip():
         return ""
     return parse_totp(text).uri()
+
+
+def _login_key(e: Entry) -> tuple | None:
+    """A login's website host, username and password, or None if it has no website."""
+    if e.type != "login" or not e.url.strip() or not e.password:
+        return None
+    url = e.url.strip()
+    try:
+        host = (urlsplit(url if "://" in url else "https://" + url).hostname or "").lower()
+    except ValueError:
+        return None
+    if host.startswith("www."):
+        host = host[4:]
+    return ("login", host, e.username.strip().lower(), e.password) if host else None
 
 
 def _entry_fingerprint(e: Entry) -> tuple:
@@ -955,7 +1089,7 @@ def read_backup(path: str, password: str) -> list[Entry]:
     key = derive_key(password, salt, n, r, p)
     plaintext = decrypt(key, nonce, ciphertext, BACKUP_AAD)
     try:
-        entries, _folders = _entries_from_plaintext(plaintext)
+        entries, _folders, _settings = _entries_from_plaintext(plaintext)
         for e in entries:
             _check_entry(e)
     except (ValueError, TypeError, VaultError) as exc:

@@ -9,7 +9,10 @@ from unittest import mock
 
 from vault_core import (Vault, VaultError, WrongPasswordError, LoginGuard,
                         generate_password, check_strength, read_backup, SYMBOLS,
-                        parse_totp, totp_code, seconds_remaining)
+                        parse_totp, totp_code, seconds_remaining, generate_passphrase,
+                        passphrase_entropy, generate_username, wordlist)
+from importers import read_import_file
+import qr_reader
 
 MASTER = "Correct-Horse-42!"
 
@@ -565,6 +568,221 @@ class FolderAndTrashTests(unittest.TestCase):
                          ("work", "11", "Old-Pass-1!"))
         card = next(x for x in reopened.entries if x.type == "card")
         self.assertEqual(card.card["brand"], "Visa")
+
+
+class PassphraseAndUsernameTests(unittest.TestCase):
+    def test_wordlist(self):
+        self.assertEqual(len(set(wordlist())), 7776)
+
+    def test_passphrase(self):
+        p = generate_passphrase(5, "-", capitalize=True, include_number=True)
+        words = p.split("-")
+        self.assertEqual(len(words), 5)
+        self.assertTrue(all(w[0].isupper() for w in words))
+        self.assertEqual(sum(ch.isdigit() for ch in p), 1)
+        plain = generate_passphrase(4, " ", capitalize=False, include_number=False)
+        self.assertTrue(all(w in wordlist() for w in plain.split(" ")))
+        self.assertNotEqual(generate_passphrase(), generate_passphrase())
+        self.assertGreater(passphrase_entropy(5), 64)
+        with self.assertRaises(ValueError):
+            generate_passphrase(2)
+
+    def test_usernames(self):
+        self.assertRegex(generate_username("word"), r"^[a-z]+\.[a-z]+\d\d$")
+        self.assertRegex(generate_username("plus", email="ali+old@gmail.com"),
+                         r"^ali\+[a-z0-9]{8}@gmail\.com$")
+        self.assertRegex(generate_username("catchall", domain="@example.com"),
+                         r"^[a-z0-9]{8}@example\.com$")
+        for kind, kw in (("plus", {"email": "not-an-email"}), ("catchall", {"domain": "x"}),
+                         ("nope", {})):
+            with self.assertRaises(ValueError):
+                generate_username(kind, **kw)
+
+
+class SettingsTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.dir.name, "vault.json")
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def test_settings_saved_encrypted_and_validated(self):
+        v = Vault.create(self.path, MASTER)
+        self.assertEqual(v.settings["auto_lock_minutes"], 5)
+        v.update_settings(auto_lock_minutes=0, clipboard_seconds=60, lock_on_minimize=True)
+        self.assertEqual(Vault.open(self.path, MASTER).settings,
+                         {"auto_lock_minutes": 0, "clipboard_seconds": 60,
+                          "lock_on_minimize": True})
+        self.assertNotIn("auto_lock", read_json(self.path).__repr__())
+        for bad in ({"auto_lock_minutes": 7}, {"clipboard_seconds": "20"}, {"colour": 1}):
+            with self.assertRaises(VaultError):
+                v.update_settings(**bad)
+        self.assertEqual(v.settings["clipboard_seconds"], 60)
+
+    def test_backup_does_not_carry_settings(self):
+        v = Vault.create(self.path, MASTER)
+        v.update_settings(auto_lock_minutes=0)
+        v.add("A", "u", "pw-Abc123!")
+        backup = os.path.join(self.dir.name, "b.spvault")
+        v.export_backup(backup, BACKUP_PW)
+        self.assertEqual(len(read_backup(backup, BACKUP_PW)), 1)
+        other = Vault.create(os.path.join(self.dir.name, "o.json"), "Other-Master-1!")
+        other.import_entries(read_backup(backup, BACKUP_PW))
+        self.assertEqual(other.settings["auto_lock_minutes"], 5)
+
+
+class ImportTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def write(self, name, text):
+        path = os.path.join(self.dir.name, name)
+        with open(path, "w", encoding="utf-8", newline="") as fh:
+            fh.write(text)
+        return path
+
+    def test_bitwarden_json(self):
+        doc = {"encrypted": False,
+               "folders": [{"id": "f1", "name": "Work"}],
+               "items": [
+                   {"type": 1, "name": "GitHub", "folderId": "f1", "favorite": True,
+                    "notes": " keep spaces ",
+                    "fields": [{"name": "PIN", "value": "11", "type": 1}],
+                    "login": {"username": "ali", "password": " pw with spaces ",
+                              "totp": "JBSWY3DPEHPK3PXP",
+                              "uris": [{"uri": "https://github.com"}, {"uri": "https://gist.github.com"}]}},
+                   {"type": 2, "name": "Note", "notes": "secret note"},
+                   {"type": 3, "name": "Visa", "card": {"cardholderName": "Ali", "number": "4111111111111111",
+                                                        "expMonth": "4", "expYear": "2029", "code": "123"}},
+                   {"type": 4, "name": "Me", "identity": {"firstName": "Ali", "passportNumber": "AB123"}},
+                   {"type": 5, "name": "Passkey thing"}]}
+        r = read_import_file(self.write("bw.json", json.dumps(doc)))
+        self.assertEqual(r.source, "Bitwarden (JSON)")
+        self.assertEqual([e.type for e in r.entries], ["login", "note", "card", "identity"])
+        gh, _, card, me = r.entries
+        self.assertEqual((gh.folder, gh.favorite, gh.password, gh.notes, gh.url),
+                         ("Work", True, " pw with spaces ", " keep spaces ", "https://github.com"))
+        self.assertEqual([f["value"] for f in gh.fields], ["11", "https://gist.github.com"])
+        self.assertTrue(gh.totp.startswith("otpauth://"))
+        self.assertEqual((card.card["exp_month"], card.card["brand"]), ("04", "Visa"))
+        self.assertEqual(me.identity["passport"], "AB123")
+        self.assertEqual(len(r.warnings), 1)
+
+    def test_encrypted_bitwarden_refused(self):
+        with self.assertRaisesRegex(VaultError, "encrypted"):
+            read_import_file(self.write("bw.json", json.dumps({"encrypted": True, "items": []})))
+
+    def test_bitwarden_csv(self):
+        text = ("folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,"
+                "login_password,login_totp\n"
+                "Social,1,login,Twitter,,\"Recovery: abc\",0,https://x.com,ali,Tw-Pass-1!,\n"
+                ",,note,Wifi,password is on the router,,0,,,,\n")
+        r = read_import_file(self.write("bw.csv", text))
+        self.assertEqual(r.source, "Bitwarden (CSV)")
+        tw, wifi = r.entries
+        self.assertEqual((tw.folder, tw.favorite, tw.fields[0]["name"], tw.password),
+                         ("Social", True, "Recovery", "Tw-Pass-1!"))
+        self.assertEqual((wifi.type, wifi.notes), ("note", "password is on the router"))
+
+    def test_chrome_firefox_lastpass_and_generic(self):
+        cases = {
+            "chrome.csv": ("name,url,username,password,note\n"
+                           "github.com,https://github.com/login,ali,Gh-Pass-1!,\n", "Chrome / Edge (CSV)"),
+            "firefox.csv": ('"url","username","password","httpRealm","formActionOrigin","guid"\n'
+                            '"https://www.reddit.com","ali","Rd-Pass-1!",,"",""\n', "Firefox (CSV)"),
+            "lastpass.csv": ("url,username,password,totp,extra,name,grouping,fav\n"
+                             "https://bank.com,ali,Bk-Pass-1!,,,Bank,Money\\Main,1\n"
+                             "http://sn,,,,Locker 42,Locker,,0\n", "LastPass (CSV)"),
+            "keepass.csv": ('"Group","Title","Username","Password","URL","Notes","TOTP"\n'
+                            '"Root/Work","Jira","ali","Jr-Pass-1!","https://jira.example.com","",""\n',
+                            "CSV (CSV)"),
+        }
+        got = {}
+        for name, (text, source) in cases.items():
+            r = read_import_file(self.write(name, text))
+            self.assertEqual(r.source, source)
+            got[name] = r.entries
+        self.assertEqual(got["chrome.csv"][0].site, "github.com")
+        self.assertEqual(got["firefox.csv"][0].site, "reddit.com")  # named from the URL
+        bank, locker = got["lastpass.csv"]
+        self.assertEqual((bank.folder, bank.favorite, locker.type, locker.notes),
+                         ("Money/Main", True, "note", "Locker 42"))
+        self.assertEqual((got["keepass.csv"][0].site, got["keepass.csv"][0].folder), ("Jira", "Root/Work"))
+
+    def test_bad_files(self):
+        for name, text in (("a.csv", ""), ("b.csv", "name,url\nx,y\n"),
+                           ("c.json", '{"hello": 1}'), ("d.csv", "name,password\n")):
+            with self.assertRaises(VaultError, msg=name):
+                read_import_file(self.write(name, text))
+
+    def test_invalid_totp_dropped_with_warning(self):
+        r = read_import_file(self.write("x.csv", "name,password,totp\nA,pw-Abc123!,not a key!\n"))
+        self.assertEqual((r.entries[0].totp, len(r.warnings)), ("", 1))
+
+    def test_same_login_under_another_name_is_skipped(self):
+        v = Vault.create(os.path.join(self.dir.name, "v.json"), MASTER)
+        v.add("GitHub", "Ali", "Gh-Pass-1!", "https://github.com")
+        r = read_import_file(self.write("c.csv", "name,url,username,password\n"
+                                        "github.com,https://www.github.com/login,ali,Gh-Pass-1!\n"
+                                        "github.com,https://github.com,ali,Other-Pass-2!\n"))
+        self.assertEqual(v.import_entries(r.entries, match_logins=True), (1, 1))
+
+    def test_imported_items_go_into_vault(self):
+        r = read_import_file(self.write("c.csv", "name,url,username,password\nA,a.com,u,Pw-Abc-1!\n"))
+        v = Vault.create(os.path.join(self.dir.name, "v.json"), MASTER)
+        self.assertEqual(v.import_entries(r.entries), (1, 0))
+        self.assertEqual(Vault.open(v.path, MASTER).entries[0].url, "a.com")
+
+
+@unittest.skipUnless(qr_reader.QR_AVAILABLE, "pillow and zxing-cpp are not installed")
+class QrTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def qr_file(self, text, name="qr.png", invert=False):
+        import zxingcpp
+        from PIL import Image, ImageOps
+        img = memoryview(zxingcpp.create_barcode(text, zxingcpp.BarcodeFormat.QRCode)
+                         .to_image(scale=5))
+        pic = ImageOps.expand(Image.frombytes("L", (img.shape[1], img.shape[0]), img.tobytes()),
+                              30, fill=255)
+        if invert:
+            pic = ImageOps.invert(pic)
+        path = os.path.join(self.dir.name, name)
+        pic.convert("RGB").save(path)
+        return path
+
+    def test_reads_otpauth_qr(self):
+        cfg = qr_reader.totp_from_image_file(
+            self.qr_file("otpauth://totp/GitHub:ali?secret=JBSWY3DPEHPK3PXP&issuer=GitHub"))
+        self.assertEqual((cfg.issuer, cfg.account), ("GitHub", "ali"))
+        self.assertEqual(cfg.secret, base64.b32decode("JBSWY3DPEHPK3PXP"))
+        inverted = qr_reader.totp_from_image_file(self.qr_file(
+            "otpauth://totp/X?secret=JBSWY3DPEHPK3PXP", "inv.png", invert=True))
+        self.assertEqual(inverted.account, "X")
+
+    def test_wrong_qr_contents(self):
+        for text, msg in (("https://example.com", "not an authenticator"),
+                          ("otpauth-migration://offline?data=abc", "Google Authenticator"),
+                          ("otpauth://hotp/X?secret=JBSWY3DPEHPK3PXP", "HOTP")):
+            with self.assertRaisesRegex(VaultError, msg):
+                qr_reader.totp_from_image_file(self.qr_file(text))
+
+    def test_no_qr_or_not_an_image(self):
+        from PIL import Image
+        blank = os.path.join(self.dir.name, "blank.png")
+        Image.new("RGB", (200, 200), "white").save(blank)
+        with self.assertRaisesRegex(VaultError, "No QR code"):
+            qr_reader.totp_from_image_file(blank)
+        with self.assertRaises(VaultError):
+            qr_reader.totp_from_image_file(__file__)
 
 
 class LoginGuardTests(unittest.TestCase):

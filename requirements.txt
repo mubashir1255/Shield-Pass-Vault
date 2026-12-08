@@ -1,1 +1,4 @@
 cryptography>=41.0
+# Optional: scanning authenticator QR codes from images
+pillow>=10.0
+zxing-cpp>=2.2
