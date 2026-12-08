@@ -19,6 +19,7 @@ from urllib.parse import urlparse
 
 from vault_core import (Vault, VaultError, WrongPasswordError, LoginGuard,
                         generate_password, check_strength, read_backup,
+                        parse_totp, totp_code, seconds_remaining,
                         MIN_MASTER_LENGTH, BACKUP_EXTENSION)
 
 APP_NAME = "Shield PassVault"
@@ -258,8 +259,16 @@ def chip(parent, text, fg, bg):
 # Main application
 # --------------------------------------------------------------------------
 
-FILTERS = (("all", "All items"), ("favorites", "Favorites"),
+FILTERS = (("all", "All items"), ("favorites", "Favorites"), ("totp", "Authenticator"),
            ("weak", "Weak passwords"), ("reused", "Reused passwords"))
+
+TOTP_WARN_SECONDS = 5  # countdown turns red for the last few seconds
+
+
+def group_code(code: str) -> str:
+    """Show a code in two halves: 123 456 or 1234 5678."""
+    half = len(code) // 2
+    return f"{code[:half]} {code[half:]}"
 
 
 class ShieldPassVaultApp(tk.Tk):
@@ -287,6 +296,8 @@ class ShieldPassVaultApp(tk.Tk):
         self.filter = "all"
         self.selected_id: str | None = None
         self._password_visible = False
+        self._totp_job = None
+        self._totp_view = None
 
         for event in ("<Key>", "<Button>", "<Motion>"):
             self.bind_all(event, self._touch, add="+")
@@ -528,6 +539,8 @@ class ShieldPassVaultApp(tk.Tk):
         self.pages[key].pack(fill="both", expand=True)
         self.nav[key].configure(bg=PRIMARY_DARK)
         self.page = key
+        if key != "vault":
+            self._cancel_totp()
         if key == "vault":
             self.refresh_list()
         elif key == "reports":
@@ -618,8 +631,10 @@ class ShieldPassVaultApp(tk.Tk):
         reused = {e.id for group in report["reused"] for e in group}
         counts = {"all": len(self.vault.entries),
                   "favorites": sum(e.favorite for e in self.vault.entries),
+                  "totp": sum(bool(e.totp) for e in self.vault.entries),
                   "weak": len(weak), "reused": len(reused)}
         keep = {"all": lambda e: True, "favorites": lambda e: e.favorite,
+                "totp": lambda e: bool(e.totp),
                 "weak": lambda e: e.id in weak, "reused": lambda e: e.id in reused}[self.filter]
         return [e for e in self.vault.search(self.search_var.get()) if keep(e)], counts
 
@@ -671,6 +686,11 @@ class ShieldPassVaultApp(tk.Tk):
             star = tk.Label(row, text="★", bg=bg, fg="#E0A800", font=font(12))
             star.pack(side="right")
             parts.append(star)
+        badge = None
+        if e.totp:
+            # Solid blue so it reads on white, hover and selected rows alike.
+            badge = chip(row, "2FA", "white", PRIMARY)
+            badge.pack(side="right", padx=(0, 8))
         tk.Frame(self.list.inner, bg=DIVIDER, height=1).pack(fill="x")
 
         def paint(colour):
@@ -679,7 +699,7 @@ class ShieldPassVaultApp(tk.Tk):
             for w in row.winfo_children():
                 if isinstance(w, tk.Canvas):
                     w.configure(bg=colour)
-        for w in parts:
+        for w in parts + ([badge] if badge else []):
             w.bind("<Button-1>", lambda _e, i=e.id: self.select(i))
             w.bind("<Double-1>", lambda _e, i=e.id: self.open_entry_dialog(self.vault.get(i)))
             w.bind("<Enter>", lambda _e, i=e.id: paint(HOVER) if i != self.selected_id else None)
@@ -719,6 +739,7 @@ class ShieldPassVaultApp(tk.Tk):
             self.delete_selected()
 
     def _render_detail(self):
+        self._cancel_totp()
         d = self.detail
         for w in d.winfo_children():
             w.destroy()
@@ -730,7 +751,24 @@ class ShieldPassVaultApp(tk.Tk):
             ttk.Label(empty, text="Select an item to view it", style="Muted.TLabel").pack(pady=8)
             return
 
-        top = tk.Frame(d, bg=CARD)
+        footer = tk.Frame(d, bg=CARD)
+        footer.pack(side="bottom", fill="x")
+        ttk.Label(footer, text=f"Updated: {format_time(e.updated)}\n"
+                               f"Created: {format_time(e.created)}",
+                  style="Muted.TLabel", justify="left").pack(anchor="w", pady=(0, 12))
+        btns = tk.Frame(footer, bg=CARD)
+        btns.pack(fill="x")
+        ttk.Button(btns, text="Edit", style="Primary.TButton",
+                   command=self.edit_selected).pack(side="left")
+        ttk.Button(btns, text="Delete", style="Danger.TButton",
+                   command=self.delete_selected).pack(side="right")
+
+        # Everything above the buttons scrolls if it is taller than the panel.
+        scroll = ScrollFrame(d)
+        scroll.pack(fill="both", expand=True, pady=(0, 12))
+        body = scroll.inner
+
+        top = tk.Frame(body, bg=CARD)
         top.pack(fill="x")
         avatar(top, e.site, CARD, size=44).pack(side="left", padx=(0, 12))
         head = tk.Frame(top, bg=CARD)
@@ -742,10 +780,10 @@ class ShieldPassVaultApp(tk.Tk):
         star.pack(side="right")
         star.bind("<Button-1>", lambda _e: self.toggle_favorite())
 
-        tk.Frame(d, bg=DIVIDER, height=1).pack(fill="x", pady=16)
+        tk.Frame(body, bg=DIVIDER, height=1).pack(fill="x", pady=16)
 
         def field(caption, value, buttons=(), style="Value.TLabel"):
-            box = tk.Frame(d, bg=CARD)
+            box = tk.Frame(body, bg=CARD)
             box.pack(fill="x", pady=(0, 14))
             head = tk.Frame(box, bg=CARD)
             head.pack(fill="x")
@@ -772,6 +810,8 @@ class ShieldPassVaultApp(tk.Tk):
         if others:
             chip(chips, f"Reused on {len(others)} other item{'s' if len(others) > 1 else ''}",
                  DANGER, DANGER_LIGHT).pack(side="left", padx=6)
+        if e.totp:
+            self._render_totp(body, e)
         if e.url:
             buttons = [("Copy", lambda: self._copy(e.url))]
             if safe_web_url(e.url):
@@ -779,18 +819,63 @@ class ShieldPassVaultApp(tk.Tk):
             field("WEBSITE", e.url, buttons)
         if e.notes:
             field("NOTES", e.notes)
+        scroll.bind_wheel(body)
 
-        footer = tk.Frame(d, bg=CARD)
-        footer.pack(side="bottom", fill="x")
-        ttk.Label(footer, text=f"Updated: {format_time(e.updated)}\n"
-                               f"Created: {format_time(e.created)}",
-                  style="Muted.TLabel", justify="left").pack(anchor="w", pady=(0, 12))
-        btns = tk.Frame(footer, bg=CARD)
-        btns.pack(fill="x")
-        ttk.Button(btns, text="Edit", style="Primary.TButton",
-                   command=self.edit_selected).pack(side="left")
-        ttk.Button(btns, text="Delete", style="Danger.TButton",
-                   command=self.delete_selected).pack(side="right")
+    def _render_totp(self, parent, e):
+        """The current authenticator code with a countdown ring, refreshed every second."""
+        try:
+            cfg = parse_totp(e.totp)
+        except VaultError:
+            cfg = None
+        box = tk.Frame(parent, bg=CARD)
+        box.pack(fill="x", pady=(0, 14))
+        head = tk.Frame(box, bg=CARD)
+        head.pack(fill="x")
+        ttk.Label(head, text="AUTHENTICATOR CODE", style="Caption.TLabel").pack(side="left",
+                                                                            anchor="s")
+        if cfg is None:
+            ttk.Label(box, text="The saved key is not valid. Edit the item to fix it.",
+                      style="Error.TLabel").pack(anchor="w", pady=(4, 0))
+            return
+        ttk.Button(head, text="Copy code", style="Small.TButton",
+                   command=lambda: self._copy(totp_code(cfg), secret=True, what="Code")
+                   ).pack(side="right")
+        line = tk.Frame(box, bg=CARD)
+        line.pack(fill="x", pady=(4, 0))
+        code = tk.Label(line, text="", bg=CARD, fg=PRIMARY, font=(MONO_FONT, 22, "bold"))
+        code.pack(side="left")
+        ring = tk.Canvas(line, width=34, height=34, bg=CARD, highlightthickness=0)
+        ring.pack(side="left", padx=(14, 0))
+        self._totp_view = (cfg, code, ring)
+        self._tick_totp()
+
+    def _tick_totp(self):
+        if self._totp_job:  # never run two refresh timers at once
+            self.after_cancel(self._totp_job)
+        self._totp_job = None
+        if not self._totp_view or not self.vault or self.vault.locked:
+            return
+        cfg, code, ring = self._totp_view
+        if not code.winfo_exists():
+            self._totp_view = None
+            return
+        now = time.time()
+        left = seconds_remaining(cfg.period, now)
+        code.configure(text=group_code(totp_code(cfg, now)))
+        colour = DANGER if left <= TOTP_WARN_SECONDS else PRIMARY
+        ring.delete("all")
+        ring.create_oval(3, 3, 31, 31, outline=DIVIDER, width=3)
+        ring.create_arc(3, 3, 31, 31, start=90, extent=-359.9 * left / cfg.period,
+                        style="arc", outline=colour, width=3)
+        ring.create_text(17, 17, text=str(left), fill=colour, font=font(9, "bold"))
+        # Wake just after the next whole second so the code changes on time.
+        self._totp_job = self.after(1000 - int(now * 1000) % 1000 + 10, self._tick_totp)
+
+    def _cancel_totp(self):
+        if self._totp_job:
+            self.after_cancel(self._totp_job)
+            self._totp_job = None
+        self._totp_view = None
 
     def _toggle_password(self):
         self._password_visible = not self._password_visible
@@ -875,6 +960,17 @@ class ShieldPassVaultApp(tk.Tk):
                                                                          sticky="w", pady=(0, 10))
         row += 3
 
+        ttk.Label(body, text="AUTHENTICATOR KEY (TOTP)", style="Caption.TLabel").grid(
+            row=row, column=0, sticky="w")
+        totp = PasswordField(body)
+        totp.grid(row=row + 1, column=0, sticky="ew", pady=(2, 2))
+        if entry:
+            totp.set(entry.totp)
+        ttk.Label(body, text="Base32 key or otpauth:// link from the site's 2FA setup. "
+                             "Leave empty if the site has none.",
+                  style="Muted.TLabel", wraplength=420).grid(row=row + 2, column=0, sticky="w", pady=(0, 10))
+        row += 3
+
         ttk.Label(body, text="NOTES", style="Caption.TLabel").grid(row=row, column=0, sticky="w")
         notes = tk.Text(body, width=46, height=4, bg=CARD, fg=TEXT, insertbackground=TEXT,
                         relief="flat", highlightthickness=1, highlightbackground=BORDER,
@@ -885,7 +981,7 @@ class ShieldPassVaultApp(tk.Tk):
         favorite = tk.BooleanVar(value=entry.favorite if entry else False)
         ttk.Checkbutton(body, text="Favorite", variable=favorite).grid(row=row + 2, column=0,
                                                                        sticky="w")
-        err = ttk.Label(body, text="", style="Error.TLabel")
+        err = ttk.Label(body, text="", style="Error.TLabel", wraplength=420)
         err.grid(row=row + 3, column=0, sticky="w", pady=(6, 0))
 
         def save():
@@ -893,6 +989,14 @@ class ShieldPassVaultApp(tk.Tk):
             data["password"] = pw.get()
             data["notes"] = notes.get("1.0", "end-1c")
             data["favorite"] = favorite.get()
+            data["totp"] = totp.get()
+            if data["totp"].strip():
+                try:
+                    parse_totp(data["totp"])
+                except VaultError as exc:
+                    err.configure(text=f"Authenticator key: {exc}")
+                    totp.focus()
+                    return
             reused = [e.site for e in self.vault.entries
                       if e.password == data["password"] and (not entry or e.id != entry.id)]
             if reused and not messagebox.askyesno(
@@ -1261,7 +1365,7 @@ class ShieldPassVaultApp(tk.Tk):
 
     # ---- clipboard, toasts, locking -------------------------------------
 
-    def _copy(self, value: str, secret: bool = False):
+    def _copy(self, value: str, secret: bool = False, what: str = "Password"):
         if not value:
             return
         self.clipboard_clear()
@@ -1271,7 +1375,7 @@ class ShieldPassVaultApp(tk.Tk):
             if self._clipboard_job:
                 self.after_cancel(self._clipboard_job)
             self._clipboard_job = self.after(CLIPBOARD_CLEAR_SECONDS * 1000, self._wipe_clipboard)
-            self.set_status(f"Password copied. Clipboard clears in {CLIPBOARD_CLEAR_SECONDS}s")
+            self.set_status(f"{what} copied. Clipboard clears in {CLIPBOARD_CLEAR_SECONDS}s")
         else:
             self.set_status("Copied")
 
@@ -1324,6 +1428,7 @@ class ShieldPassVaultApp(tk.Tk):
         if self._clipboard_job:
             self.after_cancel(self._clipboard_job)
             self._wipe_clipboard()
+        self._cancel_totp()
         if self.vault:
             self.vault.lock()
         self.vault = None
@@ -1331,6 +1436,7 @@ class ShieldPassVaultApp(tk.Tk):
         self.show_login(message)
 
     def _on_close(self):
+        self._cancel_totp()
         if self._clipboard_job:
             self._wipe_clipboard()
         if self.vault:
