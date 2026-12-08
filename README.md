@@ -16,6 +16,7 @@ ever sent over the network.
 
 ## Contents
 
+- [Install on Windows](#install-on-windows)
 - [Install on Linux](#install-on-linux)
 - [Quick start](#quick-start)
 - [Features](#features)
@@ -29,6 +30,23 @@ ever sent over the network.
 - [Screenshots](#screenshots)
 - [Limitations and possible improvements](#limitations-and-possible-improvements)
 - [License](#license)
+
+## Install on Windows
+
+Download `ShieldPassVault-1.0.0-windows-x64.exe` from the
+[Releases page](https://github.com/mubashir1255/Shield-Pass-Vault/releases) and double-click
+it. It is a single program file: nothing is installed and Python is not needed.
+
+The `.exe` is not code-signed, so the first time Windows may show "Windows protected your
+PC". Click **More info**, then **Run anyway**. To check the download, compare
+`Get-FileHash ShieldPassVault-1.0.0-windows-x64.exe` in PowerShell with the `.sha256` file
+next to it on the Releases page.
+
+Your vault is kept in `C:\Users\<you>\.shield_passvault\`.
+
+The `.exe` is built by GitHub Actions ([workflow](.github/workflows/windows-build.yml)):
+it runs the tests on Windows, builds with PyInstaller, and attaches the file to each
+release when the release is published.
 
 ## Install on Linux
 
@@ -270,8 +288,9 @@ Shield-Pass-Vault/
 ├── vault_core.py     # Security core: scrypt, AES-GCM, vault storage, backup, TOTP, generator, strength checker
 ├── test_vault.py     # Unit tests for the security core
 ├── requirements.txt
-├── assets/           # Logo images (window icon, unlock screen, header)
+├── assets/           # Logo images (window icon, unlock screen, header, Windows .ico)
 ├── packaging/linux/  # Linux build script and app-menu entry
+├── .github/workflows/  # Windows .exe build on GitHub Actions
 ├── docs/screenshots/
 └── LICENSE           # MIT
 ```
