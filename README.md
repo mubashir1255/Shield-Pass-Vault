@@ -101,8 +101,10 @@ python app.py
 
 On Linux, if Tkinter is missing: `sudo apt install python3-tk`.
 
-The only dependency is the [`cryptography`](https://cryptography.io) package (version 41 or
-newer).
+The only required package is [`cryptography`](https://cryptography.io) (version 41 or
+newer). [Pillow](https://python-pillow.org) and [zxing-cpp](https://github.com/zxing-cpp/zxing-cpp)
+are optional: they are only used to scan authenticator QR codes from images. The Windows and
+Linux releases include all three.
 
 > ⚠ **There is no password recovery.** If you forget the master password, the data cannot
 > be decrypted. That is how it is supposed to work.
@@ -122,7 +124,8 @@ newer).
 | Three-pane layout | Vault filters, item types and folders on the left, a searchable item list in the middle, the selected item's details on the right |
 | Item details | Copy any value, show or hide secrets (password, card number, security code, hidden fields), open the website, strength and "reused" labels |
 | Filters | All items, Favorites, Authenticator, each item type, each folder and the trash, each with a live count |
-| Keyboard shortcuts | Ctrl+F search, Ctrl+N new item, Ctrl+L lock, ↑/↓ move through items, Delete moves the selected item to the trash |
+| Clone | Make a copy of an item to start a similar one |
+| Keyboard shortcuts | Ctrl+F search, Ctrl+N new item, Ctrl+L lock, Ctrl+C copy password (or card number), Ctrl+U copy username, Ctrl+T copy 2FA code, ↑/↓ move through items, Delete moves the selected item to the trash |
 
 **Security**
 
@@ -131,8 +134,9 @@ newer).
 | Strong encryption | AES-256-GCM (authenticated encryption) with scrypt key derivation (N=2^15, r=8, p=1) |
 | Tamper detection | Any change to the vault file is detected and the file is refused |
 | Brute-force protection | After 3 wrong attempts unlock is blocked for 5 s, then 10 s, 20 s… up to 5 minutes; the lockout survives restarting the app |
-| Auto-lock | The vault locks after 5 minutes of inactivity; the key and decrypted items are dropped from memory |
-| Clipboard protection | Copied passwords and codes are wiped from the clipboard after 20 seconds |
+| Auto-lock | The vault locks after a time without activity that you choose (1 minute to 4 hours, default 5 minutes), and optionally when the window is minimised; the key and decrypted items are dropped from memory |
+| Clipboard protection | Copied passwords and codes are wiped from the clipboard after a time you choose (default 20 seconds) |
+| Tamper-proof settings | These settings are stored inside the encrypted vault, so they cannot be changed without the master password |
 | Safe saving | Atomic writes (no corrupted vault after a crash) and owner-only file permissions |
 | Safe links | Only http and https websites can be opened from the app |
 
@@ -140,8 +144,11 @@ newer).
 
 | Feature | Details |
 |---|---|
-| Built-in authenticator | Stores each site's 2FA key and shows the current 6- or 8-digit code with a countdown |
+| Built-in authenticator | Stores each site's 2FA key and shows the current 6- or 8-digit code with a countdown; keys can be pasted or scanned from a picture of the QR code |
 | Password generator | Cryptographically secure (`secrets` module), 8–64 characters, choice of character sets |
+| Passphrase generator | 3–12 random words from the EFF list of 7,776 words, e.g. `Jelly-Degraded-Devouring5-Backer-Tiara` (about 13 bits per word), with a separator, capitals and a number |
+| Username generator | Random words (`lumpy.walrus42`), a plus-addressed email (`you+k3x9q2ab@gmail.com`) or a catch-all address at your own domain |
+| Import from other apps | Bitwarden (JSON or CSV), Chrome, Edge, Firefox, LastPass, and any CSV file with named columns (1Password, KeePassXC…); offers to delete the plain-text export afterwards |
 | Strength meter | Live strength bar with an entropy estimate and a tip for improvement |
 | Reuse warning | Warns before saving a password already used for another item |
 | Reports | Summary tiles and lists of weak and reused passwords; click one to jump to the item |
@@ -155,23 +162,26 @@ newer).
 2. **Add items.** Click **+ New** and choose **Login**, **Card**, **Identity** or
    **Secure note** (Ctrl+N makes a login). For a login, fill in the name and password, or
    click **Generate strong password**. Tick **Favorite** to star it.
-3. **Organise.** Pick a folder in the item window, or type a new name to make one. The
+3. **Already use another password manager?** Export your items from it, then use
+   **Settings → Import from another app**.
+4. **Organise.** Pick a folder in the item window, or type a new name to make one. The
    **+** next to **Folders** in the sidebar also makes one; right-click a folder to rename
    or delete it. Use **Add a field** for extra details such as a PIN.
-4. **Add a 2FA key (optional).** When a website shows you a QR code for two-factor login,
+5. **Add a 2FA key (optional).** When a website shows you a QR code for two-factor login,
    it usually also offers a text key ("can't scan the code?"). Paste that key, or the
    `otpauth://` link, into **Authenticator key (TOTP)**. The item then shows the current code.
-5. **Copy what you need.** Select an item and use **Copy** next to the username or
+6. **Copy what you need.** Select an item and use **Copy** next to the username or
    password, or **Copy code** for the 2FA code. The clipboard is cleared after 20 seconds.
-6. **Check your passwords.** The **Reports** page shows which passwords are weak or reused;
+7. **Check your passwords.** The **Reports** page shows which passwords are weak or reused;
    click a tile to list them.
-7. **Delete safely.** **Delete** moves an item to the **Trash**. Select it there to
+8. **Delete safely.** **Delete** moves an item to the **Trash**. Select it there to
    **Restore** it or **Delete forever**.
-8. **Back up.** In **Settings**, use **Export backup…** and keep the file and its password
+9. **Back up.** In **Settings**, use **Export backup…** and keep the file and its password
    somewhere safe.
 
 Click **Lock** (or press Ctrl+L) when you step away; the vault also locks itself after
-5 minutes without activity.
+5 minutes without activity. Change that time, the clipboard time and locking on minimise
+under **Settings → Vault timeout**.
 
 ## How the security works
 
@@ -228,7 +238,10 @@ JBSW Y3DP EHPK 3PXP
 That text is the authenticator key. To use it:
 
 1. Open the login item in Shield PassVault, click **Edit**, and paste the key into
-   **Authenticator key (TOTP)**. Save.
+   **Authenticator key (TOTP)**. Save. Or, instead of copying the text key, take a
+   screenshot of the QR code and click **Scan QR code → From clipboard (screenshot)** or
+   **From image file…**; the key, and the site and account name if the item has none yet,
+   are filled in for you.
 2. The item's details now show a code that changes every 30 seconds.
 3. The website asks for a code to finish turning on 2FA: click **Copy code** and paste it
    there.
@@ -272,6 +285,27 @@ Keeping 2FA codes in the same vault as the passwords is convenient, but it means
 unlocks the vault has both factors. For your most important accounts (email, bank),
 consider a separate authenticator app.
 
+## Importing from another password manager
+
+In **Settings → Import from another app**, choose the export file from your old app:
+
+| App | How to export | File |
+|---|---|---|
+| Bitwarden | Tools → Export vault → **JSON** (not "JSON (Encrypted)"), or CSV | `.json` / `.csv` |
+| Chrome, Edge, Brave | Settings → Passwords (Password Manager) → Export passwords | `.csv` |
+| Firefox | about:logins → ⋯ → Export logins | `.csv` |
+| LastPass | Account options → Advanced → Export | `.csv` |
+| 1Password, KeePassXC, others | Export as CSV with a header row | `.csv` |
+
+The format is detected automatically. You see how many items were found, and any
+problems, before anything is imported. Bitwarden JSON brings cards, identities, secure
+notes, folders, favorites and custom fields too; the CSV formats bring logins (and
+LastPass secure notes). Items already in the vault are skipped, including logins with the
+same website, username and password saved under a different name.
+
+> The export file holds all your passwords in plain text. After importing, the app offers
+> to delete it; if you keep it, store it somewhere safe or delete it yourself.
+
 ## Encrypted backup (export / import)
 
 In **Settings → Encrypted backup**:
@@ -311,7 +345,7 @@ accident.
 python -m unittest -v
 ```
 
-55 tests cover the security core directly, without opening a window:
+71 tests cover the security core directly, without opening a window:
 
 | Group | Tests | What they check |
 |---|---|---|
@@ -319,6 +353,9 @@ python -m unittest -v
 | Backup | 12 | Export and import, no plaintext in the backup, wrong password and tampering refused, vault files not accepted as backups, duplicates skipped, favorites and 2FA keys kept, invalid 2FA keys in a backup refused |
 | Item types | 6 | Cards (brand detected, stored encrypted), identities and secure notes, rules for which fields each type has, only logins in the password report, custom fields, password history |
 | Folders and trash | 6 | Create, rename and delete folders (items keep existing), folder names in any letter case, trash and restore, delete forever and empty trash, items older than 30 days removed, trash not in reports or backups, backups keep types, folders, fields and history |
+| Generators and settings | 5 | Passphrases (word count, capitals, number, word list), usernames of each kind, settings stored encrypted and validated, settings not carried in backups |
+| Import from other apps | 8 | Bitwarden JSON (all item types, folders, fields, spaces in passwords kept) and CSV, Chrome, Firefox, LastPass and generic CSV, encrypted Bitwarden exports and bad files refused, invalid 2FA keys dropped with a warning, the same login under another name skipped |
+| QR codes | 3 | Reading `otpauth://` QR codes (also inverted), wrong QR contents and Google Authenticator export codes refused, images without a QR code; skipped if Pillow and zxing-cpp are not installed |
 | Authenticator | 7 | Every RFC 6238 Appendix B test vector for SHA-1, SHA-256 and SHA-512; Base32 keys with spaces, lowercase or missing padding; `otpauth://` links; invalid keys and HOTP links refused; countdown |
 | Generator and strength | 4 | Length and character sets, options, randomness, strength scores |
 | Login lockout | 3 | Lockout after 3 failures, survives a restart, a damaged lockout file is ignored |
@@ -328,10 +365,12 @@ python -m unittest -v
 ```
 Shield-Pass-Vault/
 ├── app.py            # Tkinter GUI: unlock, vault, generator, reports, settings, backup
-├── vault_core.py     # Security core: scrypt, AES-GCM, vault storage, backup, TOTP, generator, strength checker
+├── vault_core.py     # Security core: scrypt, AES-GCM, vault storage, backup, TOTP, generators, strength checker
+├── importers.py      # Reading exports from Bitwarden, Chrome, Firefox, LastPass and other apps
+├── qr_reader.py      # Reading authenticator QR codes from images (optional Pillow + zxing-cpp)
 ├── test_vault.py     # Unit tests for the security core
 ├── requirements.txt
-├── assets/           # Logo images (window icon, unlock screen, header, Windows .ico)
+├── assets/           # Logo images and the EFF word list for passphrases
 ├── packaging/         # Icon generator; Linux build script, app-menu entry, icons, store metadata
 ├── .github/workflows/  # Windows .exe build on GitHub Actions
 ├── docs/screenshots/
@@ -367,9 +406,13 @@ so it can be tested and reviewed on its own.
   because older versions don't know the newer item fields (item types, folders, custom
   fields). Newer versions open older vaults without any problem.
 - Possible extensions: a second factor for unlocking the vault itself, a breach check
-  against the Have I Been Pwned k-anonymity API, a dark theme, a passphrase generator,
-  importing from other password managers, browser autofill.
+  against the Have I Been Pwned k-anonymity API, a dark theme, encrypted file attachments,
+  browser autofill.
 
 ## License
 
 Shield PassVault is released under the [MIT License](LICENSE).
+
+The passphrase word list (`assets/eff_large_wordlist.txt`) is the
+[EFF Large Wordlist](https://www.eff.org/dice) by the Electronic Frontier Foundation,
+used under the [Creative Commons Attribution 3.0 License](https://creativecommons.org/licenses/by/3.0/us/).
