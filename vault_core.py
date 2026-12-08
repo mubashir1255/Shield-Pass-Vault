@@ -82,6 +82,27 @@ def decrypt(key: bytes, nonce: bytes, ciphertext: bytes, aad: bytes) -> bytes:
         raise WrongPasswordError("Wrong master password or vault was tampered with") from exc
 
 
+def _atomic_write_json(path: str, doc: dict, indent: int | None = None) -> None:
+    """Write JSON to a temp file, fsync it, then rename it over `path`, so a
+    crash never leaves a half-written file. The file is owner-only."""
+    folder = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(dir=folder, prefix=".vault-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, indent=indent)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
+    try:
+        os.chmod(path, 0o600)  # owner read/write only (no-op on Windows)
+    except OSError:
+        pass
+
+
 def _b64e(data: bytes) -> str:
     return base64.b64encode(data).decode("ascii")
 
@@ -271,33 +292,22 @@ class Vault:
 
     def save(self) -> None:
         self._require_unlocked()
+        self._write(self._key, self._salt)
+
+    def _write(self, key: bytes, salt: bytes) -> None:
+        """Encrypt the entries with the given key and atomically replace the file."""
         plaintext = json.dumps([asdict(e) for e in self.entries]).encode("utf-8")
-        nonce, ciphertext = encrypt(self._key, plaintext, self.AAD)
+        nonce, ciphertext = encrypt(key, plaintext, self.AAD)
         doc = {
             "version": VAULT_VERSION,
             "kdf_name": "scrypt",
             "kdf": self._kdf,
             "cipher": "AES-256-GCM",
-            "salt": _b64e(self._salt),
+            "salt": _b64e(salt),
             "nonce": _b64e(nonce),
             "ciphertext": _b64e(ciphertext),
         }
-        folder = os.path.dirname(os.path.abspath(self.path))
-        fd, tmp = tempfile.mkstemp(dir=folder, prefix=".vault-", suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(doc, fh, indent=2)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, self.path)
-        except BaseException:
-            if os.path.exists(tmp):
-                os.remove(tmp)
-            raise
-        try:
-            os.chmod(self.path, 0o600)  # owner read/write only (no-op on Windows)
-        except OSError:
-            pass
+        _atomic_write_json(self.path, doc, indent=2)
 
     # ---- entries --------------------------------------------------------
 
@@ -366,9 +376,12 @@ class Vault:
             raise WrongPasswordError("Current master password is wrong")
         if len(new) < MIN_MASTER_LENGTH:
             raise VaultError(f"Master password must be at least {MIN_MASTER_LENGTH} characters")
-        self._salt = os.urandom(SALT_SIZE)  # new salt -> completely new key
-        self._key = derive_key(new, self._salt, **self._kdf)
-        self.save()
+        new_salt = os.urandom(SALT_SIZE)  # new salt -> completely new key
+        new_key = derive_key(new, new_salt, **self._kdf)
+        # Write the file first and only switch keys once that succeeded, so a
+        # failed save leaves the open vault still matching the file on disk.
+        self._write(new_key, new_salt)
+        self._salt, self._key = new_salt, new_key
 
     def lock(self) -> None:
         """Forget the key and the decrypted entries."""
@@ -386,14 +399,45 @@ class Vault:
 
 class LoginGuard:
     """Slows down password guessing in the app: after 3 failed attempts the
-    unlock is blocked for a delay that doubles each time (5s, 10s, 20s...)."""
+    unlock is blocked for a delay that doubles each time (5s, 10s, 20s...).
+
+    If `state_path` is given, the failure count and lockout time are saved
+    there, so closing and reopening the app does not reset the lockout. This
+    only slows down guessing through the app; protection against offline
+    attacks on a copied vault file comes from scrypt."""
 
     FREE_ATTEMPTS = 3
     BASE_DELAY = 5
+    MAX_DELAY = 300
 
-    def __init__(self):
+    def __init__(self, state_path: str | None = None):
+        self.state_path = state_path
         self.failures = 0
         self.locked_until = 0.0
+        self._load()
+
+    def _load(self) -> None:
+        if not self.state_path:
+            return
+        try:
+            with open(self.state_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            failures = int(data["failures"])
+            locked_until = float(data["locked_until"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return  # missing or unreadable: start fresh
+        self.failures = max(0, failures)
+        # Never trust a lockout further ahead than the maximum delay.
+        self.locked_until = min(locked_until, time.time() + self.MAX_DELAY)
+
+    def _save(self) -> None:
+        if not self.state_path:
+            return
+        try:
+            _atomic_write_json(self.state_path, {"failures": self.failures,
+                                                 "locked_until": self.locked_until})
+        except OSError:
+            pass  # the in-memory lockout still applies
 
     def seconds_left(self) -> int:
         return max(0, math.ceil(self.locked_until - time.time()))
@@ -402,8 +446,10 @@ class LoginGuard:
         self.failures += 1
         if self.failures >= self.FREE_ATTEMPTS:
             delay = self.BASE_DELAY * 2 ** (self.failures - self.FREE_ATTEMPTS)
-            self.locked_until = time.time() + min(delay, 300)
+            self.locked_until = time.time() + min(delay, self.MAX_DELAY)
+        self._save()
 
     def record_success(self) -> None:
         self.failures = 0
         self.locked_until = 0.0
+        self._save()

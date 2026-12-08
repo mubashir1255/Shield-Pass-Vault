@@ -5,6 +5,7 @@ import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 from vault_core import (Vault, VaultError, WrongPasswordError, LoginGuard,
                         generate_password, check_strength, SYMBOLS)
@@ -92,6 +93,16 @@ class VaultTests(unittest.TestCase):
             Vault.open(self.path, MASTER)
         self.assertEqual(len(Vault.open(self.path, "AnotherGood1!").entries), 1)
 
+    def test_failed_master_change_keeps_old_password(self):
+        v = Vault.create(self.path, MASTER)
+        v.add("X", "u", "pw-Abc123!")
+        with mock.patch("vault_core.os.replace", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                v.change_master_password(MASTER, "AnotherGood1!")
+        # The file was not changed, and the open vault must still match it.
+        v.add("Y", "u", "pw-Def456!")
+        self.assertEqual(len(Vault.open(self.path, MASTER).entries), 2)
+
     def test_lock_clears_data(self):
         v = Vault.create(self.path, MASTER)
         v.add("X", "u", "pw-Abc123!")
@@ -146,6 +157,25 @@ class LoginGuardTests(unittest.TestCase):
         self.assertGreater(g.seconds_left(), 0)
         g.record_success()
         self.assertEqual(g.seconds_left(), 0)
+
+    def test_lockout_survives_restart(self):
+        with tempfile.TemporaryDirectory() as d:
+            state = os.path.join(d, "login_guard.json")
+            g = LoginGuard(state)
+            for _ in range(3):
+                g.record_failure()
+            self.assertGreater(LoginGuard(state).seconds_left(), 0)
+            self.assertEqual(LoginGuard(state).failures, 3)
+            g.record_success()
+            self.assertEqual(LoginGuard(state).seconds_left(), 0)
+            self.assertEqual(LoginGuard(state).failures, 0)
+
+    def test_corrupt_guard_file_is_ignored(self):
+        with tempfile.TemporaryDirectory() as d:
+            state = os.path.join(d, "login_guard.json")
+            with open(state, "w") as fh:
+                fh.write("not json")
+            self.assertEqual(LoginGuard(state).failures, 0)
 
 
 if __name__ == "__main__":

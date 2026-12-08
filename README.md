@@ -18,11 +18,11 @@ single master password using **scrypt**. The master password itself is never sto
 | Strength meter | Live strength bar with entropy estimate and improvement tips |
 | Security check | Reports weak and reused passwords across the vault |
 | Reuse warning | Warns before saving a password already used on another site |
-| Brute-force protection | After 3 wrong attempts unlock is blocked, delay doubles each time (5s, 10s, 20s…) |
+| Brute-force protection | After 3 wrong attempts unlock is blocked, delay doubles each time (5s, 10s, 20s…); the lockout survives restarting the app |
 | Auto-lock | Vault locks after 5 minutes of inactivity; key and data are cleared from memory |
 | Clipboard protection | Copied passwords are wiped from the clipboard after 20 seconds |
 | Safe saving | Atomic writes (no corrupted vault on crash), file permissions set to owner-only |
-| Change master password | Re-encrypts the vault with a new salt and key |
+| Change master password | Re-encrypts the vault with a new salt and key; if saving fails, the old password keeps working |
 
 ## How the security works
 
@@ -84,10 +84,10 @@ environment variable to store it somewhere else.
 python -m unittest -v
 ```
 
-15 tests cover encryption round-trips, wrong-password rejection, tamper detection,
-no plaintext on disk, nonce freshness, editing/deleting/searching, master password change,
-locking, the weak/reused report, the password generator, the strength checker and the
-login lockout.
+18 tests cover encryption round-trips, wrong-password rejection, tamper detection,
+no plaintext on disk, nonce freshness, editing/deleting/searching, master password change
+(including a failed save), locking, the weak/reused report, the password generator, the
+strength checker and the login lockout (including surviving a restart).
 
 ## Project structure
 
@@ -115,6 +115,9 @@ so it can be tested and reviewed on its own.
 
 - Python cannot reliably wipe strings from memory, so decrypted data may remain in RAM
   until garbage collected. Production managers use lower-level languages for this.
+- The login lockout (stored in `login_guard.json` next to the vault) only slows down
+  guessing through the app. Someone with a copy of `vault.json` can skip it; against
+  them, the slow scrypt key derivation is what protects the vault.
 - Single-user, single-device: no sync or cloud backup.
 - Possible extensions: encrypted export/import, two-factor unlock (TOTP), breach check
   against the Have I Been Pwned k-anonymity API, browser autofill.

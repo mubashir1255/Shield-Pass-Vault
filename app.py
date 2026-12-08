@@ -19,6 +19,7 @@ APP_NAME = "Shield PassVault"
 DATA_DIR = os.environ.get("SHIELD_VAULT_DIR",
                           os.path.join(os.path.expanduser("~"), ".shield_passvault"))
 VAULT_PATH = os.path.join(DATA_DIR, "vault.json")
+GUARD_PATH = os.path.join(DATA_DIR, "login_guard.json")
 
 AUTO_LOCK_SECONDS = 5 * 60      # lock after 5 minutes without activity
 CLIPBOARD_CLEAR_SECONDS = 20    # wipe copied passwords from clipboard
@@ -101,7 +102,8 @@ class ShieldPassVaultApp(tk.Tk):
         self._setup_style()
 
         self.vault: Vault | None = None
-        self.guard = LoginGuard()
+        os.makedirs(DATA_DIR, exist_ok=True)
+        self.guard = LoginGuard(GUARD_PATH)
         self.last_activity = time.time()
         self._clipboard_job = None
         self._clipboard_value = None
