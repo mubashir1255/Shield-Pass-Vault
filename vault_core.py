@@ -22,15 +22,20 @@ How the vault is protected
 from __future__ import annotations
 
 import base64
+import binascii
+import hashlib
+import hmac
 import json
 import math
 import os
 import secrets
 import string
+import struct
 import tempfile
 import time
 import uuid
 from dataclasses import dataclass, field, asdict
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -223,6 +228,130 @@ def check_strength(password: str) -> Strength:
     else:
         score, label = 4, "Very strong"
     return Strength(score, label, round(entropy, 1), feedback)
+
+
+# --------------------------------------------------------------------------
+# Authenticator codes (TOTP, RFC 6238 on top of HOTP, RFC 4226)
+# --------------------------------------------------------------------------
+
+TOTP_ALGORITHMS = {"SHA1": hashlib.sha1, "SHA256": hashlib.sha256, "SHA512": hashlib.sha512}
+TOTP_DIGITS = (6, 8)
+TOTP_MIN_PERIOD, TOTP_MAX_PERIOD = 1, 300
+TOTP_MIN_SECRET_BYTES = 8
+
+
+@dataclass(frozen=True)
+class TotpConfig:
+    """A parsed authenticator key: the shared secret and how codes are made."""
+    secret: bytes
+    algorithm: str = "SHA1"
+    digits: int = 6
+    period: int = 30
+    issuer: str = ""
+    account: str = ""
+
+    def uri(self) -> str:
+        """The key as a normalised otpauth:// URI (the form stored in the vault)."""
+        if self.issuer and self.account:
+            label = f"{self.issuer}:{self.account}"
+        else:
+            label = self.account or self.issuer
+        params = {"secret": base64.b32encode(self.secret).decode("ascii").rstrip("=")}
+        if self.issuer:
+            params["issuer"] = self.issuer
+        params.update(algorithm=self.algorithm, digits=self.digits, period=self.period)
+        return f"otpauth://totp/{quote(label, safe='@:')}?{urlencode(params, quote_via=quote)}"
+
+
+def _decode_base32(text: str) -> bytes:
+    cleaned = "".join(text.split()).upper().rstrip("=")
+    if not cleaned:
+        raise VaultError("The authenticator key is empty")
+    cleaned += "=" * (-len(cleaned) % 8)
+    try:
+        secret = base64.b32decode(cleaned)
+    except (binascii.Error, ValueError) as exc:
+        raise VaultError("The authenticator key is not valid Base32 "
+                         "(letters A-Z and digits 2-7)") from exc
+    if len(secret) < TOTP_MIN_SECRET_BYTES:
+        raise VaultError("The authenticator key is too short")
+    return secret
+
+
+def _query_int(query: dict, name: str, default: int) -> int:
+    values = query.get(name)
+    if not values:
+        return default
+    try:
+        return int(values[0])
+    except ValueError as exc:
+        raise VaultError(f"The authenticator link has an invalid {name}") from exc
+
+
+def parse_totp(text: str) -> TotpConfig:
+    """Parse a Base32 secret or an otpauth://totp/... link.
+
+    Raises VaultError with a readable message for anything else.
+    """
+    text = text.strip()
+    if not text.lower().startswith("otpauth:"):
+        if "://" in text:
+            raise VaultError("Enter a Base32 key or an otpauth:// link")
+        return TotpConfig(_decode_base32(text))
+
+    parts = urlsplit(text)
+    kind = parts.netloc.lower()
+    if kind == "hotp":
+        raise VaultError("Counter-based (HOTP) keys are not supported, only time-based (TOTP)")
+    if kind != "totp":
+        raise VaultError("The authenticator link must start with otpauth://totp/")
+    query = parse_qs(parts.query)
+    secret_values = query.get("secret")
+    if not secret_values or not secret_values[0].strip():
+        raise VaultError("The authenticator link has no secret")
+    secret = _decode_base32(secret_values[0])
+
+    algorithm = query.get("algorithm", ["SHA1"])[0].upper()
+    if algorithm not in TOTP_ALGORITHMS:
+        raise VaultError("The authenticator algorithm must be SHA1, SHA256 or SHA512")
+    digits = _query_int(query, "digits", 6)
+    if digits not in TOTP_DIGITS:
+        raise VaultError("Authenticator codes must have 6 or 8 digits")
+    period = _query_int(query, "period", 30)
+    if not TOTP_MIN_PERIOD <= period <= TOTP_MAX_PERIOD:
+        raise VaultError(f"The code period must be {TOTP_MIN_PERIOD}-{TOTP_MAX_PERIOD} seconds")
+
+    label = unquote(parts.path.lstrip("/"))
+    issuer = query.get("issuer", [""])[0].strip()
+    account = label
+    if ":" in label:
+        label_issuer, account = label.split(":", 1)
+        issuer = issuer or label_issuer.strip()
+    return TotpConfig(secret, algorithm, digits, period, issuer, account.strip())
+
+
+def hotp(secret: bytes, counter: int, digits: int = 6, algorithm: str = "SHA1") -> str:
+    """RFC 4226: HMAC the 8-byte counter, then dynamic truncation to `digits` digits."""
+    mac = hmac.new(secret, struct.pack(">Q", counter), TOTP_ALGORITHMS[algorithm]).digest()
+    offset = mac[-1] & 0x0F
+    value = struct.unpack(">I", mac[offset:offset + 4])[0] & 0x7FFFFFFF
+    return str(value % 10 ** digits).zfill(digits)
+
+
+def totp_code(secret_config, at_time: float | None = None) -> str:
+    """RFC 6238: the HOTP code for the current time step.
+
+    `secret_config` is a TotpConfig, a Base32 key or an otpauth:// link.
+    """
+    cfg = secret_config if isinstance(secret_config, TotpConfig) else parse_totp(secret_config)
+    now = time.time() if at_time is None else at_time
+    return hotp(cfg.secret, int(now // cfg.period), cfg.digits, cfg.algorithm)
+
+
+def seconds_remaining(period: int = 30, at_time: float | None = None) -> int:
+    """Whole seconds until the current code expires (period .. 1)."""
+    now = time.time() if at_time is None else at_time
+    return math.ceil(period - now % period)
 
 
 # --------------------------------------------------------------------------

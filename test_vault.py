@@ -8,7 +8,8 @@ import unittest
 from unittest import mock
 
 from vault_core import (Vault, VaultError, WrongPasswordError, LoginGuard,
-                        generate_password, check_strength, read_backup, SYMBOLS)
+                        generate_password, check_strength, read_backup, SYMBOLS,
+                        parse_totp, totp_code, seconds_remaining)
 
 MASTER = "Correct-Horse-42!"
 
@@ -250,6 +251,88 @@ class GeneratorAndStrengthTests(unittest.TestCase):
         self.assertEqual(check_strength("password").score, 0)
         self.assertLessEqual(check_strength("abc12345").score, 1)
         self.assertGreaterEqual(check_strength("T7#kq!Vz2@Lm9$Wp").score, 3)
+
+
+def b32(raw: bytes) -> str:
+    return base64.b32encode(raw).decode("ascii")
+
+
+# RFC 6238 Appendix B: the seed for each algorithm and the expected 8-digit codes.
+RFC_SEEDS = {
+    "SHA1": b"12345678901234567890",
+    "SHA256": b"12345678901234567890123456789012",
+    "SHA512": b"1234567890" * 6 + b"1234",
+}
+RFC_VECTORS = [  # (time, SHA1, SHA256, SHA512)
+    (59, "94287082", "46119246", "90693936"),
+    (1111111109, "07081804", "68084774", "25091201"),
+    (1111111111, "14050471", "67062674", "99943326"),
+    (1234567890, "89005924", "91819424", "93441116"),
+    (2000000000, "69279037", "90698825", "38618901"),
+    (20000000000, "65353130", "77737706", "47863826"),
+]
+
+
+class TotpTests(unittest.TestCase):
+    def test_rfc6238_vectors(self):
+        for t, *codes in RFC_VECTORS:
+            for alg, expected in zip(("SHA1", "SHA256", "SHA512"), codes):
+                uri = (f"otpauth://totp/Test?secret={b32(RFC_SEEDS[alg])}"
+                       f"&algorithm={alg}&digits=8&period=30")
+                with self.subTest(alg=alg, t=t):
+                    self.assertEqual(totp_code(parse_totp(uri), at_time=t), expected)
+
+    def test_six_digit_default(self):
+        # The SHA1 vector's last 6 digits, with default settings.
+        cfg = parse_totp(b32(RFC_SEEDS["SHA1"]))
+        self.assertEqual((cfg.algorithm, cfg.digits, cfg.period), ("SHA1", 6, 30))
+        self.assertEqual(totp_code(cfg, at_time=59), "287082")
+        self.assertEqual(totp_code(b32(RFC_SEEDS["SHA1"]), at_time=59), "287082")
+
+    def test_base32_spaces_lowercase_missing_padding(self):
+        secret = b32(b"hello-totp-key!!")  # 16 bytes -> 26 chars + "=" padding
+        self.assertTrue(secret.endswith("="))
+        messy = " ".join(secret.rstrip("=").lower()[i:i + 4]
+                         for i in range(0, len(secret.rstrip("=")), 4))
+        self.assertEqual(parse_totp(messy).secret, b"hello-totp-key!!")
+
+    def test_otpauth_uri(self):
+        uri = ("otpauth://totp/Example%20Co:ali%40example.com?secret=JBSWY3DPEHPK3PXP"
+               "&issuer=Example%20Co&algorithm=sha256&digits=8&period=60")
+        cfg = parse_totp(uri)
+        self.assertEqual(cfg.secret, base64.b32decode("JBSWY3DPEHPK3PXP"))
+        self.assertEqual((cfg.issuer, cfg.account), ("Example Co", "ali@example.com"))
+        self.assertEqual((cfg.algorithm, cfg.digits, cfg.period), ("SHA256", 8, 60))
+        # The normalised URI parses back to the same settings.
+        self.assertEqual(parse_totp(cfg.uri()), cfg)
+
+    def test_issuer_taken_from_label(self):
+        cfg = parse_totp("otpauth://totp/GitHub:ali?secret=JBSWY3DPEHPK3PXP")
+        self.assertEqual((cfg.issuer, cfg.account), ("GitHub", "ali"))
+
+    def test_invalid_input_rejected(self):
+        bad = [
+            "", "   ", "not base32 !!", "JBSWY3DPEHPK3PX1",    # '1' is not Base32
+            "ABC",                                              # too short
+            "otpauth://hotp/X?secret=JBSWY3DPEHPK3PXP&counter=1",
+            "otpauth://totp/X", "otpauth://totp/X?secret=",
+            "otpauth://totp/X?secret=JBSWY3DPEHPK3PXP&digits=7",
+            "otpauth://totp/X?secret=JBSWY3DPEHPK3PXP&digits=abc",
+            "otpauth://totp/X?secret=JBSWY3DPEHPK3PXP&period=0",
+            "otpauth://totp/X?secret=JBSWY3DPEHPK3PXP&period=100000",
+            "otpauth://totp/X?secret=JBSWY3DPEHPK3PXP&algorithm=MD5",
+            "https://example.com/?secret=JBSWY3DPEHPK3PXP",
+        ]
+        for text in bad:
+            with self.subTest(text=text):
+                with self.assertRaises(VaultError):
+                    parse_totp(text)
+
+    def test_seconds_remaining(self):
+        self.assertEqual(seconds_remaining(30, at_time=0), 30)
+        self.assertEqual(seconds_remaining(30, at_time=59), 1)
+        self.assertEqual(seconds_remaining(30, at_time=60.5), 30)
+        self.assertEqual(seconds_remaining(60, at_time=61), 59)
 
 
 class LoginGuardTests(unittest.TestCase):
