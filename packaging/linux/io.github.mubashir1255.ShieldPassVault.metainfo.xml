@@ -1,0 +1,85 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- AppStream metadata: what software stores (Ubuntu App Center, GNOME Software,
+     KDE Discover) show for Shield PassVault. -->
+<component type="desktop-application">
+  <id>io.github.mubashir1255.ShieldPassVault</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+
+  <name>Shield PassVault</name>
+  <summary>Offline password manager with 2FA</summary>
+  <developer id="io.github.mubashir1255">
+    <name>Mubashir Fayyaz</name>
+  </developer>
+
+  <description>
+    <p>
+      Shield PassVault keeps your passwords and two-factor (2FA) keys in one encrypted
+      file on your own computer. It works fully offline: nothing is ever sent over the
+      network.
+    </p>
+    <ul>
+      <li>AES-256-GCM encryption with a scrypt-derived key; the master password is never stored</li>
+      <li>Built-in authenticator that shows your 2FA codes with a live countdown</li>
+      <li>Password generator, strength meter and reports on weak and reused passwords</li>
+      <li>Encrypted backups to move your vault to another computer</li>
+      <li>Auto-lock, clipboard clearing and growing delays after wrong passwords</li>
+    </ul>
+  </description>
+
+  <launchable type="desktop-id">shield-passvault.desktop</launchable>
+  <icon type="stock">shield-passvault</icon>
+  <provides>
+    <binary>shield-passvault</binary>
+  </provides>
+
+  <url type="homepage">https://github.com/mubashir1255/Shield-Pass-Vault</url>
+  <url type="bugtracker">https://github.com/mubashir1255/Shield-Pass-Vault/issues</url>
+
+  <screenshots>
+    <screenshot type="default">
+      <caption>Your vault with a live 2FA code</caption>
+      <image>https://raw.githubusercontent.com/mubashir1255/Shield-Pass-Vault/main/docs/screenshots/main.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Items with a 2FA key</caption>
+      <image>https://raw.githubusercontent.com/mubashir1255/Shield-Pass-Vault/main/docs/screenshots/authenticator.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Password generator</caption>
+      <image>https://raw.githubusercontent.com/mubashir1255/Shield-Pass-Vault/main/docs/screenshots/generator.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Reports on weak and reused passwords</caption>
+      <image>https://raw.githubusercontent.com/mubashir1255/Shield-Pass-Vault/main/docs/screenshots/reports.png</image>
+    </screenshot>
+  </screenshots>
+
+  <categories>
+    <category>Utility</category>
+    <category>Security</category>
+  </categories>
+
+  <keywords>
+    <keyword>password</keyword>
+    <keyword>vault</keyword>
+    <keyword>2FA</keyword>
+    <keyword>TOTP</keyword>
+    <keyword>authenticator</keyword>
+  </keywords>
+
+  <content_rating type="oars-1.1"/>
+
+  <releases>
+    <release version="1.0.1" date="2026-12-08">
+      <description>
+        <p>A clearer app icon that looks right on light and dark themes and in software stores, plus store information for the app.</p>
+      </description>
+    </release>
+    <release version="1.0.0" date="2026-12-08">
+      <description>
+        <p>First release.</p>
+      </description>
+    </release>
+  </releases>
+</component>

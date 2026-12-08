@@ -4,7 +4,7 @@
 
 <p align="center">
 A secure, offline desktop password manager with a built-in authenticator, written in Python.<br>
-Version 1.0.0 · MIT License
+Version 1.0.1 · MIT License
 </p>
 
 Shield PassVault keeps your passwords and two-factor (2FA) keys in one encrypted file on your
@@ -33,13 +33,13 @@ ever sent over the network.
 
 ## Install on Windows
 
-Download `ShieldPassVault-1.0.0-windows-x64.exe` from the
+Download `ShieldPassVault-1.0.1-windows-x64.exe` from the
 [Releases page](https://github.com/mubashir1255/Shield-Pass-Vault/releases) and double-click
 it. It is a single program file: nothing is installed and Python is not needed.
 
 The `.exe` is not code-signed, so the first time Windows may show "Windows protected your
 PC". Click **More info**, then **Run anyway**. To check the download, compare
-`Get-FileHash ShieldPassVault-1.0.0-windows-x64.exe` in PowerShell with the `.sha256` file
+`Get-FileHash ShieldPassVault-1.0.1-windows-x64.exe` in PowerShell with the `.sha256` file
 next to it on the Releases page.
 
 Your vault is kept in `C:\Users\<you>\.shield_passvault\`.
@@ -50,17 +50,17 @@ release when the release is published.
 
 ## Install on Linux
 
-Version 1.0.0 is packaged for 64-bit Linux in two forms. Neither needs Python installed.
+Version 1.0.1 is packaged for 64-bit Linux in two forms. Neither needs Python installed.
 
 | File | What it is |
 |---|---|
-| `shield-passvault_1.0.0_amd64.deb` | Installable package for Ubuntu, Debian and Linux Mint: adds Shield PassVault to the app menu and a `shield-passvault` command |
-| `ShieldPassVault-1.0.0-linux-x86_64` | Portable single program file: run it from anywhere, nothing is installed |
+| `shield-passvault_1.0.1_amd64.deb` | Installable package for Ubuntu, Debian and Linux Mint: adds Shield PassVault to the app menu and a `shield-passvault` command |
+| `ShieldPassVault-1.0.1-linux-x86_64` | Portable single program file: run it from anywhere, nothing is installed |
 
 Install the package:
 
 ```bash
-sudo apt install ./shield-passvault_1.0.0_amd64.deb
+sudo apt install ./shield-passvault_1.0.1_amd64.deb
 ```
 
 Then open **Shield PassVault** from the app menu, or run `shield-passvault`. To remove it:
@@ -70,8 +70,8 @@ Then open **Shield PassVault** from the app menu, or run `shield-passvault`. To 
 Run the portable file instead:
 
 ```bash
-chmod +x ShieldPassVault-1.0.0-linux-x86_64
-./ShieldPassVault-1.0.0-linux-x86_64
+chmod +x ShieldPassVault-1.0.1-linux-x86_64
+./ShieldPassVault-1.0.1-linux-x86_64
 ```
 
 ### Building the Linux release yourself
@@ -289,7 +289,7 @@ Shield-Pass-Vault/
 ├── test_vault.py     # Unit tests for the security core
 ├── requirements.txt
 ├── assets/           # Logo images (window icon, unlock screen, header, Windows .ico)
-├── packaging/linux/  # Linux build script and app-menu entry
+├── packaging/         # Icon generator; Linux build script, app-menu entry, icons, store metadata
 ├── .github/workflows/  # Windows .exe build on GitHub Actions
 ├── docs/screenshots/
 └── LICENSE           # MIT

@@ -23,7 +23,7 @@ from vault_core import (Vault, VaultError, WrongPasswordError, LoginGuard,
                         MIN_MASTER_LENGTH, BACKUP_EXTENSION)
 
 APP_NAME = "Shield PassVault"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 DATA_DIR = os.environ.get("SHIELD_VAULT_DIR",
                           os.path.join(os.path.expanduser("~"), ".shield_passvault"))
 VAULT_PATH = os.path.join(DATA_DIR, "vault.json")
