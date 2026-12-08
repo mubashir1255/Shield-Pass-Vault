@@ -23,6 +23,7 @@ from vault_core import (Vault, VaultError, WrongPasswordError, LoginGuard,
                         MIN_MASTER_LENGTH, BACKUP_EXTENSION)
 
 APP_NAME = "Shield PassVault"
+APP_VERSION = "1.0.0"
 DATA_DIR = os.environ.get("SHIELD_VAULT_DIR",
                           os.path.join(os.path.expanduser("~"), ".shield_passvault"))
 VAULT_PATH = os.path.join(DATA_DIR, "vault.json")
@@ -273,7 +274,7 @@ def group_code(code: str) -> str:
 
 class ShieldPassVaultApp(tk.Tk):
     def __init__(self):
-        super().__init__()
+        super().__init__(className="ShieldPassVault")
         _pick_fonts(self)
         self.title(APP_NAME)
         self._images = self._load_images()
@@ -1257,6 +1258,7 @@ class ShieldPassVaultApp(tk.Tk):
                                f"(N=2^15, r=8, p=1).\nAuto-lock after {AUTO_LOCK_SECONDS // 60} "
                                f"minutes, clipboard cleared after {CLIPBOARD_CLEAR_SECONDS}s.\n"
                                f"Shortcuts: Ctrl+F search, Ctrl+N new item, Ctrl+L lock.\n\n"
+                               f"Version {APP_VERSION}\n"
                                f"Vault file: {display_path(VAULT_PATH)}"),
                   style="Muted.TLabel", justify="left")).pack(anchor="w", fill="x", pady=(10, 0))
         return page
@@ -1445,6 +1447,9 @@ class ShieldPassVaultApp(tk.Tk):
 
 
 def main():
+    if "--version" in sys.argv[1:]:
+        print(f"{APP_NAME} {APP_VERSION}")
+        return
     try:
         app = ShieldPassVaultApp()
     except tk.TclError as exc:
