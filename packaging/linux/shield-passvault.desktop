@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Shield PassVault
+GenericName=Password Manager
+Comment=Offline password manager with a built-in authenticator
+Exec=shield-passvault
+Icon=shield-passvault
+Terminal=false
+Categories=Utility;Security;
+Keywords=password;vault;2fa;totp;authenticator;
+StartupWMClass=ShieldPassVault

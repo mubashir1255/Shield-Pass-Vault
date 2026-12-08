@@ -7,3 +7,8 @@ vault.json
 .vault-*.tmp
 # backups contain your passwords (encrypted)
 *.spvault
+# build output
+build/
+dist/
+*.spec
+*.deb

@@ -3,7 +3,8 @@
 <h1 align="center">Shield PassVault</h1>
 
 <p align="center">
-A secure, offline desktop password manager with a built-in authenticator, written in Python.
+A secure, offline desktop password manager with a built-in authenticator, written in Python.<br>
+Version 1.0.0 · MIT License
 </p>
 
 Shield PassVault keeps your passwords and two-factor (2FA) keys in one encrypted file on your
@@ -15,6 +16,7 @@ ever sent over the network.
 
 ## Contents
 
+- [Install on Linux](#install-on-linux)
 - [Quick start](#quick-start)
 - [Features](#features)
 - [Using the app](#using-the-app)
@@ -26,6 +28,46 @@ ever sent over the network.
 - [Project structure](#project-structure)
 - [Screenshots](#screenshots)
 - [Limitations and possible improvements](#limitations-and-possible-improvements)
+- [License](#license)
+
+## Install on Linux
+
+Version 1.0.0 is packaged for 64-bit Linux in two forms. Neither needs Python installed.
+
+| File | What it is |
+|---|---|
+| `shield-passvault_1.0.0_amd64.deb` | Installable package for Ubuntu, Debian and Linux Mint: adds Shield PassVault to the app menu and a `shield-passvault` command |
+| `ShieldPassVault-1.0.0-linux-x86_64` | Portable single program file: run it from anywhere, nothing is installed |
+
+Install the package:
+
+```bash
+sudo apt install ./shield-passvault_1.0.0_amd64.deb
+```
+
+Then open **Shield PassVault** from the app menu, or run `shield-passvault`. To remove it:
+`sudo apt remove shield-passvault`. Removing the app does not delete your vault in
+`~/.shield_passvault/`.
+
+Run the portable file instead:
+
+```bash
+chmod +x ShieldPassVault-1.0.0-linux-x86_64
+./ShieldPassVault-1.0.0-linux-x86_64
+```
+
+### Building the Linux release yourself
+
+The build uses [PyInstaller](https://pyinstaller.org) and `dpkg-deb`:
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install pyinstaller -r requirements.txt
+PYTHON=.venv/bin/python packaging/linux/build.sh dist
+```
+
+Both files appear in `dist/`. The package requires glibc 2.39 or newer (Ubuntu 24.04 or
+later) when built on Ubuntu 24.04; build on an older system to support older ones.
 
 ## Quick start
 
@@ -229,7 +271,9 @@ Shield-Pass-Vault/
 ├── test_vault.py     # Unit tests for the security core
 ├── requirements.txt
 ├── assets/           # Logo images (window icon, unlock screen, header)
-└── docs/screenshots/
+├── packaging/linux/  # Linux build script and app-menu entry
+├── docs/screenshots/
+└── LICENSE           # MIT
 ```
 
 The security logic (`vault_core.py`) is completely separate from the GUI (`app.py`),
@@ -259,3 +303,7 @@ so it can be tested and reviewed on its own.
 - Possible extensions: a second factor for unlocking the vault itself, a breach check
   against the Have I Been Pwned k-anonymity API, a dark theme, folders or tags, browser
   autofill.
+
+## License
+
+Shield PassVault is released under the [MIT License](LICENSE).

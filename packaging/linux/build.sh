@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Build the Linux release of Shield PassVault:
+#   - shield-passvault_<version>_<arch>.deb    installable package (menu entry, icon, `shield-passvault` command)
+#   - ShieldPassVault-<version>-linux-<machine> portable single-file program
+#
+# Usage:  packaging/linux/build.sh [output-dir]      (default: ./dist)
+# Needs a Python with pyinstaller and cryptography installed; set PYTHON to use a
+# specific one, e.g.  PYTHON=.venv/bin/python packaging/linux/build.sh ~/Downloads
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+OUT="$(mkdir -p "${1:-$ROOT/dist}" && cd "${1:-$ROOT/dist}" && pwd)"
+PY="${PYTHON:-python3}"
+VERSION="$("$PY" "$ROOT/app.py" --version | awk '{print $NF}')"
+ARCH="$(dpkg --print-architecture)"
+MACHINE="$(uname -m)"
+BUILD="$(mktemp -d)"
+trap 'rm -rf "$BUILD"' EXIT
+
+echo "Building Shield PassVault $VERSION for $ARCH ..."
+common=(--noconfirm --clean --log-level WARN --name shield-passvault
+        --add-data "$ROOT/assets:assets"
+        --workpath "$BUILD/work" --specpath "$BUILD")
+"$PY" -m PyInstaller "${common[@]}" --onedir  --distpath "$BUILD/onedir"  "$ROOT/app.py"
+"$PY" -m PyInstaller "${common[@]}" --onefile --distpath "$BUILD/onefile" "$ROOT/app.py"
+
+# ---- .deb package -------------------------------------------------------
+PKG="$BUILD/deb"
+install -d "$PKG/DEBIAN" "$PKG/opt" "$PKG/usr/bin" \
+           "$PKG/usr/share/applications" \
+           "$PKG/usr/share/icons/hicolor/256x256/apps" \
+           "$PKG/usr/share/icons/hicolor/64x64/apps" \
+           "$PKG/usr/share/doc/shield-passvault"
+cp -a "$BUILD/onedir/shield-passvault" "$PKG/opt/shield-passvault"
+ln -s /opt/shield-passvault/shield-passvault "$PKG/usr/bin/shield-passvault"
+install -m 644 "$ROOT/packaging/linux/shield-passvault.desktop" "$PKG/usr/share/applications/"
+install -m 644 "$ROOT/assets/logo_256.png" "$PKG/usr/share/icons/hicolor/256x256/apps/shield-passvault.png"
+install -m 644 "$ROOT/assets/logo_64.png"  "$PKG/usr/share/icons/hicolor/64x64/apps/shield-passvault.png"
+install -m 644 "$ROOT/LICENSE" "$PKG/usr/share/doc/shield-passvault/copyright"
+chmod -R u+rwX,go+rX,go-w "$PKG"
+
+MAINT_NAME="$(git -C "$ROOT" config user.name || echo "Shield PassVault")"
+MAINT_EMAIL="$(git -C "$ROOT" config user.email || echo "noreply@localhost")"
+SIZE_KB="$(du -sk --exclude=DEBIAN "$PKG" | cut -f1)"
+LIBC="$(dpkg-query -W -f='${Version}' libc6 | cut -d- -f1)"
+cat > "$PKG/DEBIAN/control" <<CONTROL
+Package: shield-passvault
+Version: $VERSION
+Architecture: $ARCH
+Maintainer: $MAINT_NAME <$MAINT_EMAIL>
+Installed-Size: $SIZE_KB
+Depends: libc6 (>= $LIBC)
+Section: utils
+Priority: optional
+Homepage: https://github.com/mubashir1255/Shield-Pass-Vault
+Description: Offline password manager with a built-in authenticator
+ Shield PassVault keeps passwords and two-factor (TOTP) keys in one file
+ encrypted with AES-256-GCM under a scrypt-derived key. It works fully
+ offline and stores nothing outside the user's home folder.
+CONTROL
+for script in postinst postrm; do
+  cat > "$PKG/DEBIAN/$script" <<'HOOK'
+#!/bin/sh
+set -e
+command -v update-desktop-database >/dev/null && update-desktop-database -q /usr/share/applications || true
+command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+HOOK
+  chmod 755 "$PKG/DEBIAN/$script"
+done
+
+DEB="$OUT/shield-passvault_${VERSION}_${ARCH}.deb"
+dpkg-deb --build --root-owner-group "$PKG" "$DEB" >/dev/null
+
+# ---- portable single file ---------------------------------------------------
+PORTABLE="$OUT/ShieldPassVault-${VERSION}-linux-${MACHINE}"
+install -m 755 "$BUILD/onefile/shield-passvault" "$PORTABLE"
+
+echo "Done:"
+ls -lh "$DEB" "$PORTABLE"
