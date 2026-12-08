@@ -1,0 +1,409 @@
+"""
+Shield PassVault - security core.
+
+Everything security related lives here, separate from the GUI, so it can be
+tested on its own.
+
+How the vault is protected
+--------------------------
+1. Key derivation: the master password is never stored. A 256-bit key is
+   derived from it with scrypt (memory-hard, slows down brute force) using a
+   random 16-byte salt that is saved next to the vault.
+2. Encryption: the whole vault (a JSON list of entries) is encrypted with
+   AES-256-GCM. GCM is authenticated encryption: if the password is wrong or
+   the file was tampered with, decryption fails instead of returning garbage.
+   That authentication tag is also how we check the master password.
+3. A fresh random 12-byte nonce is used on every save (never reuse a nonce
+   with the same key in GCM).
+4. Saves are atomic (write temp file, then rename) so a crash cannot leave a
+   half-written vault.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import math
+import os
+import secrets
+import string
+import tempfile
+import time
+import uuid
+from dataclasses import dataclass, field, asdict
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
+
+VAULT_VERSION = 1
+SALT_SIZE = 16
+NONCE_SIZE = 12
+KEY_SIZE = 32  # 256-bit AES key
+
+# scrypt cost parameters: N=2^15, r=8, p=1 uses ~32 MB RAM per guess.
+SCRYPT_N = 2 ** 15
+SCRYPT_R = 8
+SCRYPT_P = 1
+
+MIN_MASTER_LENGTH = 8
+
+
+class VaultError(Exception):
+    """Base error for vault problems."""
+
+
+class WrongPasswordError(VaultError):
+    """Master password is wrong, or the vault file was modified."""
+
+
+# --------------------------------------------------------------------------
+# Crypto helpers
+# --------------------------------------------------------------------------
+
+def derive_key(password: str, salt: bytes, n: int = SCRYPT_N,
+               r: int = SCRYPT_R, p: int = SCRYPT_P) -> bytes:
+    """Turn the master password into a 256-bit key with scrypt."""
+    kdf = Scrypt(salt=salt, length=KEY_SIZE, n=n, r=r, p=p)
+    return kdf.derive(password.encode("utf-8"))
+
+
+def encrypt(key: bytes, plaintext: bytes, aad: bytes) -> tuple[bytes, bytes]:
+    """AES-256-GCM encrypt. Returns (nonce, ciphertext+tag)."""
+    nonce = os.urandom(NONCE_SIZE)
+    return nonce, AESGCM(key).encrypt(nonce, plaintext, aad)
+
+
+def decrypt(key: bytes, nonce: bytes, ciphertext: bytes, aad: bytes) -> bytes:
+    """AES-256-GCM decrypt. Raises WrongPasswordError if authentication fails."""
+    try:
+        return AESGCM(key).decrypt(nonce, ciphertext, aad)
+    except InvalidTag as exc:
+        raise WrongPasswordError("Wrong master password or vault was tampered with") from exc
+
+
+def _b64e(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
+
+
+def _b64d(text: str) -> bytes:
+    return base64.b64decode(text.encode("ascii"))
+
+
+# --------------------------------------------------------------------------
+# Password generator and strength checker
+# --------------------------------------------------------------------------
+
+AMBIGUOUS = set("Il1O0o")
+SYMBOLS = "!@#$%^&*()-_=+[]{};:,.<>?/"
+
+
+def generate_password(length: int = 16, upper: bool = True, lower: bool = True,
+                      digits: bool = True, symbols: bool = True,
+                      avoid_ambiguous: bool = False) -> str:
+    """Generate a random password using the OS's secure RNG (secrets module).
+
+    Guarantees at least one character from every selected group.
+    """
+    groups = []
+    if upper:
+        groups.append(string.ascii_uppercase)
+    if lower:
+        groups.append(string.ascii_lowercase)
+    if digits:
+        groups.append(string.digits)
+    if symbols:
+        groups.append(SYMBOLS)
+    if not groups:
+        raise ValueError("Select at least one character type")
+    if avoid_ambiguous:
+        groups = ["".join(c for c in g if c not in AMBIGUOUS) for g in groups]
+    if length < len(groups):
+        raise ValueError(f"Length must be at least {len(groups)}")
+
+    alphabet = "".join(groups)
+    chars = [secrets.choice(g) for g in groups]
+    chars += [secrets.choice(alphabet) for _ in range(length - len(chars))]
+    # Fisher-Yates shuffle with the secure RNG so the guaranteed characters
+    # are not always at the start.
+    for i in range(len(chars) - 1, 0, -1):
+        j = secrets.randbelow(i + 1)
+        chars[i], chars[j] = chars[j], chars[i]
+    return "".join(chars)
+
+
+COMMON_PASSWORDS = {
+    "password", "123456", "12345678", "123456789", "qwerty", "abc123",
+    "password1", "111111", "123123", "admin", "letmein", "welcome",
+    "iloveyou", "monkey", "dragon", "football", "baseball", "master",
+    "sunshine", "princess", "qwerty123", "1q2w3e4r", "pakistan", "000000",
+}
+
+
+@dataclass
+class Strength:
+    score: int          # 0 (very weak) .. 4 (very strong)
+    label: str
+    entropy_bits: float
+    feedback: list[str]
+
+
+def check_strength(password: str) -> Strength:
+    """Estimate password strength from length, character variety and patterns."""
+    feedback: list[str] = []
+    if not password:
+        return Strength(0, "Empty", 0.0, ["Enter a password"])
+
+    pool = 0
+    if any(c.islower() for c in password):
+        pool += 26
+    if any(c.isupper() for c in password):
+        pool += 26
+    if any(c.isdigit() for c in password):
+        pool += 10
+    if any(not c.isalnum() for c in password):
+        pool += 33
+    entropy = len(password) * math.log2(pool) if pool else 0.0
+
+    lowered = password.lower()
+    if lowered in COMMON_PASSWORDS:
+        return Strength(0, "Very weak", entropy, ["This is a very common password"])
+
+    # Penalise repeated characters and simple sequences.
+    if len(set(password)) <= len(password) // 3:
+        entropy *= 0.5
+        feedback.append("Too many repeated characters")
+    seqs = ["abcdefghijklmnopqrstuvwxyz", "0123456789", "qwertyuiop", "asdfghjkl"]
+    if any(s[i:i + 4] in lowered for s in seqs for i in range(len(s) - 3)):
+        entropy -= 10
+        feedback.append("Avoid sequences like 'abcd' or '1234'")
+
+    if len(password) < 12:
+        feedback.append("Use at least 12 characters")
+    if not any(c.isupper() for c in password):
+        feedback.append("Add uppercase letters")
+    if not any(c.isdigit() for c in password):
+        feedback.append("Add numbers")
+    if not any(not c.isalnum() for c in password):
+        feedback.append("Add symbols")
+
+    entropy = max(entropy, 0.0)
+    if entropy < 28:
+        score, label = 0, "Very weak"
+    elif entropy < 36:
+        score, label = 1, "Weak"
+    elif entropy < 60:
+        score, label = 2, "Fair"
+    elif entropy < 80:
+        score, label = 3, "Strong"
+    else:
+        score, label = 4, "Very strong"
+    return Strength(score, label, round(entropy, 1), feedback)
+
+
+# --------------------------------------------------------------------------
+# Vault
+# --------------------------------------------------------------------------
+
+@dataclass
+class Entry:
+    site: str
+    username: str
+    password: str
+    url: str = ""
+    notes: str = ""
+    id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    created: float = field(default_factory=time.time)
+    updated: float = field(default_factory=time.time)
+
+
+class Vault:
+    """An unlocked vault. Holds the derived key in memory while unlocked."""
+
+    AAD = b"ShieldPassVault-v1"  # bound to the ciphertext, authenticated by GCM
+
+    def __init__(self, path: str, key: bytes, salt: bytes, kdf_params: dict,
+                 entries: list[Entry]):
+        self.path = path
+        self._key: bytes | None = key
+        self._salt = salt
+        self._kdf = kdf_params
+        self.entries = entries
+
+    # ---- creating / opening ---------------------------------------------
+
+    @staticmethod
+    def exists(path: str) -> bool:
+        return os.path.isfile(path)
+
+    @classmethod
+    def create(cls, path: str, master_password: str) -> "Vault":
+        if len(master_password) < MIN_MASTER_LENGTH:
+            raise VaultError(f"Master password must be at least {MIN_MASTER_LENGTH} characters")
+        if os.path.exists(path):
+            raise VaultError("A vault already exists at this location")
+        salt = os.urandom(SALT_SIZE)
+        params = {"n": SCRYPT_N, "r": SCRYPT_R, "p": SCRYPT_P}
+        vault = cls(path, derive_key(master_password, salt, **params), salt, params, [])
+        vault.save()
+        return vault
+
+    @classmethod
+    def open(cls, path: str, master_password: str) -> "Vault":
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            salt = _b64d(data["salt"])
+            params = data["kdf"]
+            nonce = _b64d(data["nonce"])
+            ciphertext = _b64d(data["ciphertext"])
+        except (OSError, ValueError, KeyError) as exc:
+            raise VaultError(f"Vault file is missing or corrupted: {exc}") from exc
+        if data.get("version") != VAULT_VERSION:
+            raise VaultError("Unsupported vault version")
+
+        key = derive_key(master_password, salt, params["n"], params["r"], params["p"])
+        plaintext = decrypt(key, nonce, ciphertext, cls.AAD)
+        entries = [Entry(**e) for e in json.loads(plaintext.decode("utf-8"))]
+        return cls(path, key, salt, params, entries)
+
+    # ---- saving ---------------------------------------------------------
+
+    def save(self) -> None:
+        self._require_unlocked()
+        plaintext = json.dumps([asdict(e) for e in self.entries]).encode("utf-8")
+        nonce, ciphertext = encrypt(self._key, plaintext, self.AAD)
+        doc = {
+            "version": VAULT_VERSION,
+            "kdf_name": "scrypt",
+            "kdf": self._kdf,
+            "cipher": "AES-256-GCM",
+            "salt": _b64e(self._salt),
+            "nonce": _b64e(nonce),
+            "ciphertext": _b64e(ciphertext),
+        }
+        folder = os.path.dirname(os.path.abspath(self.path))
+        fd, tmp = tempfile.mkstemp(dir=folder, prefix=".vault-", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(doc, fh, indent=2)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, self.path)
+        except BaseException:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            raise
+        try:
+            os.chmod(self.path, 0o600)  # owner read/write only (no-op on Windows)
+        except OSError:
+            pass
+
+    # ---- entries --------------------------------------------------------
+
+    def add(self, site: str, username: str, password: str, url: str = "",
+            notes: str = "") -> Entry:
+        self._require_unlocked()
+        if not site.strip():
+            raise VaultError("Site / app name is required")
+        if not password:
+            raise VaultError("Password is required")
+        entry = Entry(site.strip(), username.strip(), password, url.strip(), notes)
+        self.entries.append(entry)
+        self.save()
+        return entry
+
+    def update(self, entry_id: str, **changes) -> Entry:
+        self._require_unlocked()
+        entry = self.get(entry_id)
+        if "site" in changes and not str(changes["site"]).strip():
+            raise VaultError("Site / app name is required")
+        if "password" in changes and not changes["password"]:
+            raise VaultError("Password is required")
+        for k, v in changes.items():
+            if k not in ("site", "username", "password", "url", "notes"):
+                raise VaultError(f"Unknown field: {k}")
+            setattr(entry, k, v.strip() if k != "password" and k != "notes" else v)
+        entry.updated = time.time()
+        self.save()
+        return entry
+
+    def delete(self, entry_id: str) -> None:
+        self._require_unlocked()
+        self.entries.remove(self.get(entry_id))
+        self.save()
+
+    def get(self, entry_id: str) -> Entry:
+        for e in self.entries:
+            if e.id == entry_id:
+                return e
+        raise VaultError("Entry not found")
+
+    def search(self, query: str) -> list[Entry]:
+        q = query.strip().lower()
+        items = sorted(self.entries, key=lambda e: e.site.lower())
+        if not q:
+            return items
+        return [e for e in items
+                if q in e.site.lower() or q in e.username.lower() or q in e.url.lower()]
+
+    # ---- security reports ----------------------------------------------
+
+    def health_report(self) -> dict:
+        """Find weak and reused passwords."""
+        weak = [e for e in self.entries if check_strength(e.password).score <= 1]
+        by_pw: dict[str, list[Entry]] = {}
+        for e in self.entries:
+            by_pw.setdefault(e.password, []).append(e)
+        reused = [group for group in by_pw.values() if len(group) > 1]
+        return {"total": len(self.entries), "weak": weak, "reused": reused}
+
+    # ---- master password / locking -------------------------------------
+
+    def change_master_password(self, old: str, new: str) -> None:
+        self._require_unlocked()
+        if not secrets.compare_digest(derive_key(old, self._salt, **self._kdf), self._key):
+            raise WrongPasswordError("Current master password is wrong")
+        if len(new) < MIN_MASTER_LENGTH:
+            raise VaultError(f"Master password must be at least {MIN_MASTER_LENGTH} characters")
+        self._salt = os.urandom(SALT_SIZE)  # new salt -> completely new key
+        self._key = derive_key(new, self._salt, **self._kdf)
+        self.save()
+
+    def lock(self) -> None:
+        """Forget the key and the decrypted entries."""
+        self._key = None
+        self.entries = []
+
+    @property
+    def locked(self) -> bool:
+        return self._key is None
+
+    def _require_unlocked(self) -> None:
+        if self._key is None:
+            raise VaultError("Vault is locked")
+
+
+class LoginGuard:
+    """Slows down password guessing in the app: after 3 failed attempts the
+    unlock is blocked for a delay that doubles each time (5s, 10s, 20s...)."""
+
+    FREE_ATTEMPTS = 3
+    BASE_DELAY = 5
+
+    def __init__(self):
+        self.failures = 0
+        self.locked_until = 0.0
+
+    def seconds_left(self) -> int:
+        return max(0, math.ceil(self.locked_until - time.time()))
+
+    def record_failure(self) -> None:
+        self.failures += 1
+        if self.failures >= self.FREE_ATTEMPTS:
+            delay = self.BASE_DELAY * 2 ** (self.failures - self.FREE_ATTEMPTS)
+            self.locked_until = time.time() + min(delay, 300)
+
+    def record_success(self) -> None:
+        self.failures = 0
+        self.locked_until = 0.0

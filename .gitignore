@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+# never commit a real vault
+vault.json
+.vault-*.tmp

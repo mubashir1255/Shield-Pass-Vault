@@ -1,0 +1,152 @@
+"""Tests for the Shield PassVault security core. Run: python -m unittest -v"""
+
+import base64
+import json
+import os
+import tempfile
+import unittest
+
+from vault_core import (Vault, VaultError, WrongPasswordError, LoginGuard,
+                        generate_password, check_strength, SYMBOLS)
+
+MASTER = "Correct-Horse-42!"
+
+
+def read_json(path):
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def write_json(path, data):
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh)
+
+
+class VaultTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.dir.name, "vault.json")
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def test_create_add_reopen(self):
+        v = Vault.create(self.path, MASTER)
+        v.add("GitHub", "ali", "s3cret!Pass")
+        v2 = Vault.open(self.path, MASTER)
+        self.assertEqual(len(v2.entries), 1)
+        self.assertEqual(v2.entries[0].password, "s3cret!Pass")
+
+    def test_wrong_password_rejected(self):
+        Vault.create(self.path, MASTER)
+        with self.assertRaises(WrongPasswordError):
+            Vault.open(self.path, "wrong-password")
+
+    def test_file_contains_no_plaintext(self):
+        v = Vault.create(self.path, MASTER)
+        v.add("MyBank", "user@example.com", "VerySecretPassword123")
+        with open(self.path, encoding="utf-8") as fh:
+            raw = fh.read()
+        for s in ("MyBank", "user@example.com", "VerySecretPassword123", MASTER):
+            self.assertNotIn(s, raw)
+
+    def test_tampering_detected(self):
+        v = Vault.create(self.path, MASTER)
+        v.add("Site", "u", "p@ssw0rd")
+        data = read_json(self.path)
+        ct = bytearray(base64.b64decode(data["ciphertext"]))
+        ct[0] ^= 1
+        data["ciphertext"] = base64.b64encode(bytes(ct)).decode()
+        write_json(self.path, data)
+        with self.assertRaises(WrongPasswordError):
+            Vault.open(self.path, MASTER)
+
+    def test_new_nonce_every_save(self):
+        v = Vault.create(self.path, MASTER)
+        n1 = read_json(self.path)["nonce"]
+        v.save()
+        n2 = read_json(self.path)["nonce"]
+        self.assertNotEqual(n1, n2)
+
+    def test_short_master_rejected(self):
+        with self.assertRaises(VaultError):
+            Vault.create(self.path, "short")
+
+    def test_update_delete_search(self):
+        v = Vault.create(self.path, MASTER)
+        a = v.add("GitHub", "ali", "pw1-Abc!")
+        v.add("Gmail", "ali@gmail.com", "pw2-Abc!")
+        v.update(a.id, password="newPW-123!")
+        self.assertEqual(Vault.open(self.path, MASTER).get(a.id).password, "newPW-123!")
+        self.assertEqual([e.site for e in v.search("gm")], ["Gmail"])
+        v.delete(a.id)
+        self.assertEqual(len(Vault.open(self.path, MASTER).entries), 1)
+
+    def test_change_master_password(self):
+        v = Vault.create(self.path, MASTER)
+        v.add("X", "u", "pw-Abc123!")
+        with self.assertRaises(WrongPasswordError):
+            v.change_master_password("nope", "AnotherGood1!")
+        v.change_master_password(MASTER, "AnotherGood1!")
+        with self.assertRaises(WrongPasswordError):
+            Vault.open(self.path, MASTER)
+        self.assertEqual(len(Vault.open(self.path, "AnotherGood1!").entries), 1)
+
+    def test_lock_clears_data(self):
+        v = Vault.create(self.path, MASTER)
+        v.add("X", "u", "pw-Abc123!")
+        v.lock()
+        self.assertTrue(v.locked)
+        self.assertEqual(v.entries, [])
+        with self.assertRaises(VaultError):
+            v.add("Y", "u", "p")
+
+    def test_health_report(self):
+        v = Vault.create(self.path, MASTER)
+        v.add("A", "u", "password")
+        v.add("B", "u", "Same-Pass-123!x")
+        v.add("C", "u", "Same-Pass-123!x")
+        r = v.health_report()
+        self.assertEqual([e.site for e in r["weak"]], ["A"])
+        self.assertEqual(len(r["reused"]), 1)
+
+
+class GeneratorAndStrengthTests(unittest.TestCase):
+    def test_generator_length_and_groups(self):
+        for _ in range(50):
+            p = generate_password(16)
+            self.assertEqual(len(p), 16)
+            self.assertTrue(any(c.isupper() for c in p))
+            self.assertTrue(any(c.islower() for c in p))
+            self.assertTrue(any(c.isdigit() for c in p))
+            self.assertTrue(any(c in SYMBOLS for c in p))
+
+    def test_generator_options(self):
+        p = generate_password(20, upper=False, symbols=False, avoid_ambiguous=True)
+        self.assertTrue(p.isalnum() and p == p.lower())
+        self.assertFalse(set(p) & set("Il1O0o"))
+        with self.assertRaises(ValueError):
+            generate_password(10, False, False, False, False)
+
+    def test_generator_is_random(self):
+        self.assertEqual(len({generate_password(16) for _ in range(100)}), 100)
+
+    def test_strength(self):
+        self.assertEqual(check_strength("password").score, 0)
+        self.assertLessEqual(check_strength("abc12345").score, 1)
+        self.assertGreaterEqual(check_strength("T7#kq!Vz2@Lm9$Wp").score, 3)
+
+
+class LoginGuardTests(unittest.TestCase):
+    def test_lockout_after_three_failures(self):
+        g = LoginGuard()
+        g.record_failure(); g.record_failure()
+        self.assertEqual(g.seconds_left(), 0)
+        g.record_failure()
+        self.assertGreater(g.seconds_left(), 0)
+        g.record_success()
+        self.assertEqual(g.seconds_left(), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
