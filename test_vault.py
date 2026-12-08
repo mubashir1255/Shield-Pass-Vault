@@ -120,6 +120,49 @@ class VaultTests(unittest.TestCase):
         old = asdict(e); del old["favorite"]
         self.assertFalse(Entry(**old).favorite)
 
+    def test_totp_saved_normalised_and_encrypted(self):
+        v = Vault.create(self.path, MASTER)
+        e = v.add("GitHub", "ali", "s3cret!Pass", totp="jbsw y3dp ehpk 3pxp")
+        self.assertTrue(e.totp.startswith("otpauth://totp/"))
+        reopened = Vault.open(self.path, MASTER).get(e.id)
+        self.assertEqual(parse_totp(reopened.totp).secret, base64.b32decode("JBSWY3DPEHPK3PXP"))
+        with open(self.path, encoding="utf-8") as fh:
+            raw = fh.read()
+        self.assertNotIn("JBSWY3DPEHPK3PXP", raw)
+        self.assertNotIn("otpauth", raw)
+
+    def test_totp_update_and_clear(self):
+        v = Vault.create(self.path, MASTER)
+        e = v.add("GitHub", "ali", "s3cret!Pass")
+        self.assertEqual(e.totp, "")
+        v.update(e.id, totp="otpauth://totp/GitHub:ali?secret=JBSWY3DPEHPK3PXP&digits=8")
+        self.assertEqual(parse_totp(Vault.open(self.path, MASTER).get(e.id).totp).digits, 8)
+        v.update(e.id, totp="  ")
+        self.assertEqual(Vault.open(self.path, MASTER).get(e.id).totp, "")
+
+    def test_invalid_totp_rejected_on_save(self):
+        v = Vault.create(self.path, MASTER)
+        with self.assertRaises(VaultError):
+            v.add("GitHub", "ali", "s3cret!Pass", totp="not a key!")
+        e = v.add("GitHub", "ali", "s3cret!Pass")
+        with self.assertRaises(VaultError):
+            v.update(e.id, totp="otpauth://hotp/X?secret=JBSWY3DPEHPK3PXP")
+        self.assertEqual(Vault.open(self.path, MASTER).get(e.id).totp, "")
+
+    def test_old_entries_without_totp_still_open(self):
+        v = Vault.create(self.path, MASTER)
+        v.add("GitHub", "ali", "s3cret!Pass")
+        # Rewrite the vault as an older version would have: no totp field.
+        from vault_core import encrypt, _b64e
+        doc = read_json(self.path)
+        items = [{k: val for k, val in vars(e).items() if k not in ("totp", "favorite")}
+                 for e in v.entries]
+        nonce, ct = encrypt(v._key, json.dumps(items).encode(), Vault.AAD)
+        doc["nonce"], doc["ciphertext"] = _b64e(nonce), _b64e(ct)
+        write_json(self.path, doc)
+        e = Vault.open(self.path, MASTER).entries[0]
+        self.assertEqual((e.totp, e.favorite), ("", False))
+
     def test_lock_clears_data(self):
         v = Vault.create(self.path, MASTER)
         v.add("X", "u", "pw-Abc123!")
@@ -216,6 +259,38 @@ class BackupTests(unittest.TestCase):
         self.vault.export_backup(self.backup, BACKUP_PW)
         favs = [e.site for e in read_backup(self.backup, BACKUP_PW) if e.favorite]
         self.assertEqual(favs, [self.vault.entries[0].site])
+
+    def test_backup_keeps_totp_and_hides_secret(self):
+        self.vault.update(self.vault.entries[0].id, totp="JBSWY3DPEHPK3PXP")
+        self.vault.export_backup(self.backup, BACKUP_PW)
+        with open(self.backup, encoding="utf-8") as fh:
+            raw = fh.read()
+        self.assertNotIn("JBSWY3DPEHPK3PXP", raw)
+        self.assertNotIn("otpauth", raw)
+        other = Vault.create(os.path.join(self.dir.name, "o.json"), "Other-Master-1!")
+        other.import_entries(read_backup(self.backup, BACKUP_PW))
+        imported = Vault.open(other.path, "Other-Master-1!")
+        keys = [parse_totp(e.totp).secret for e in imported.entries if e.totp]
+        self.assertEqual(keys, [base64.b32decode("JBSWY3DPEHPK3PXP")])
+
+    def test_import_treats_different_totp_as_different_item(self):
+        self.vault.export_backup(self.backup, BACKUP_PW)
+        self.vault.update(self.vault.entries[0].id, totp="JBSWY3DPEHPK3PXP")
+        added, skipped = self.vault.import_entries(read_backup(self.backup, BACKUP_PW))
+        self.assertEqual((added, skipped), (1, 1))
+
+    def test_backup_with_invalid_totp_rejected(self):
+        from vault_core import encrypt, derive_key, _b64e, BACKUP_AAD
+        self.vault.export_backup(self.backup, BACKUP_PW)
+        doc = read_json(self.backup)
+        key = derive_key(BACKUP_PW, base64.b64decode(doc["salt"]))
+        items = [dict(vars(e), totp="otpauth://hotp/X?secret=JBSWY3DPEHPK3PXP")
+                 for e in self.vault.entries]
+        nonce, ct = encrypt(key, json.dumps(items).encode(), BACKUP_AAD)
+        doc["nonce"], doc["ciphertext"] = _b64e(nonce), _b64e(ct)
+        write_json(self.backup, doc)
+        with self.assertRaises(VaultError):
+            read_backup(self.backup, BACKUP_PW)
 
     def test_import_into_same_vault_gives_unique_ids(self):
         self.vault.export_backup(self.backup, BACKUP_PW)

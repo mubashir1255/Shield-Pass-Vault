@@ -366,6 +366,7 @@ class Entry:
     url: str = ""
     notes: str = ""
     favorite: bool = False
+    totp: str = ""  # normalised otpauth://totp link, or "" for none
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
     created: float = field(default_factory=time.time)
     updated: float = field(default_factory=time.time)
@@ -445,14 +446,14 @@ class Vault:
     # ---- entries --------------------------------------------------------
 
     def add(self, site: str, username: str, password: str, url: str = "",
-            notes: str = "", favorite: bool = False) -> Entry:
+            notes: str = "", favorite: bool = False, totp: str = "") -> Entry:
         self._require_unlocked()
         if not site.strip():
             raise VaultError("Site / app name is required")
         if not password:
             raise VaultError("Password is required")
         entry = Entry(site.strip(), username.strip(), password, url.strip(), notes,
-                      bool(favorite))
+                      bool(favorite), _normalise_totp(totp))
         self.entries.append(entry)
         self.save()
         return entry
@@ -515,13 +516,19 @@ class Vault:
             raise VaultError("Site / app name is required")
         if "password" in changes and not changes["password"]:
             raise VaultError("Password is required")
-        for k, v in changes.items():
-            if k not in ("site", "username", "password", "url", "notes", "favorite"):
+        allowed = ("site", "username", "password", "url", "notes", "favorite", "totp")
+        cleaned = {}
+        for k, v in changes.items():  # validate everything before changing anything
+            if k not in allowed:
                 raise VaultError(f"Unknown field: {k}")
             if k == "favorite":
                 v = bool(v)
+            elif k == "totp":
+                v = _normalise_totp(v)
             elif k in ("site", "username", "url"):
                 v = v.strip()
+            cleaned[k] = v
+        for k, v in cleaned.items():
             setattr(entry, k, v)
         entry.updated = time.time()
         self.save()
@@ -589,9 +596,16 @@ class Vault:
 BACKUP_AAD = b"ShieldPassVault-backup-v1"  # differs from the vault's AAD
 
 
+def _normalise_totp(text: str) -> str:
+    """Validate an authenticator key and return it as an otpauth link ("" for none)."""
+    if not text or not text.strip():
+        return ""
+    return parse_totp(text).uri()
+
+
 def _entry_fingerprint(e: Entry) -> tuple:
     return (e.site.strip().lower(), e.username.strip().lower(), e.password,
-            e.url.strip(), e.notes)
+            e.url.strip(), e.notes, e.totp)
 
 
 def read_backup(path: str, password: str) -> list[Entry]:
@@ -628,10 +642,11 @@ def read_backup(path: str, password: str) -> list[Entry]:
         entries = [Entry(**item) for item in items]
         for e in entries:
             if not all(isinstance(getattr(e, f), str)
-                       for f in ("site", "username", "password", "url", "notes", "id")) \
+                       for f in ("site", "username", "password", "url", "notes", "id", "totp")) \
                     or not isinstance(e.favorite, bool):
                 raise TypeError("bad field type")
-    except (ValueError, TypeError) as exc:
+            e.totp = _normalise_totp(e.totp)
+    except (ValueError, TypeError, VaultError) as exc:
         raise VaultError(f"Backup contents are invalid: {exc}") from exc
     return entries
 
