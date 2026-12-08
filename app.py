@@ -19,9 +19,12 @@ from urllib.parse import urlparse
 
 from vault_core import (Vault, VaultError, WrongPasswordError, LoginGuard,
                         generate_password, check_strength, read_backup,
+                        generate_passphrase, passphrase_entropy, generate_username,
                         parse_totp, totp_code, seconds_remaining,
                         ITEM_TYPES, ITEM_TYPE_LABELS, TRASH_DAYS,
                         MIN_MASTER_LENGTH, BACKUP_EXTENSION)
+from importers import read_import_file
+import qr_reader
 
 APP_NAME = "Shield PassVault"
 APP_VERSION = "1.1.0"
@@ -31,8 +34,6 @@ VAULT_PATH = os.path.join(DATA_DIR, "vault.json")
 GUARD_PATH = os.path.join(DATA_DIR, "login_guard.json")
 ASSETS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
 
-AUTO_LOCK_SECONDS = 5 * 60      # lock after 5 minutes without activity
-CLIPBOARD_CLEAR_SECONDS = 20    # wipe copied passwords from clipboard
 
 # Colours: light theme with a blue primary colour.
 PRIMARY = "#175DDC"
@@ -286,6 +287,15 @@ TOTP_HELP = (
     "it can make your codes. Leave the field empty if the site has no 2FA.")
 
 
+def strength_from_bits(bits: float) -> tuple[int, str]:
+    """Score and label for an entropy estimate (same scale as check_strength)."""
+    for limit, score, label in ((28, 0, "Very weak"), (36, 1, "Weak"), (60, 2, "Fair"),
+                                (80, 3, "Strong")):
+        if bits < limit:
+            return score, label
+    return 4, "Very strong"
+
+
 def filter_title(key: str) -> str:
     if key.startswith("type:"):
         return TYPE_PLURALS[key[5:]]
@@ -386,6 +396,10 @@ class ShieldPassVaultApp(tk.Tk):
         self.bind("<Up>", lambda e: self._move_selection(-1, e))
         self.bind("<Down>", lambda e: self._move_selection(1, e))
         self.bind("<Delete>", self._delete_key)
+        self.bind("<Control-c>", lambda e: self._copy_shortcut("password", e))
+        self.bind("<Control-u>", lambda e: self._copy_shortcut("username", e))
+        self.bind("<Control-t>", lambda e: self._copy_shortcut("code", e))
+        self.bind("<Unmap>", self._on_unmap)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(1000, self._auto_lock_tick)
 
@@ -458,6 +472,10 @@ class ShieldPassVaultApp(tk.Tk):
         st.map("Header.TButton", background=[("active", "#0E3F80")],
                lightcolor=[("active", "#0E3F80")], darkcolor=[("active", "#0E3F80")])
 
+        st.configure("TRadiobutton", background=CARD, foreground=TEXT, focuscolor=CARD,
+                     indicatorbackground=CARD, indicatorforeground=PRIMARY, bordercolor=BORDER)
+        st.map("TRadiobutton", background=[("active", CARD)],
+               indicatorbackground=[("selected", CARD), ("pressed", PRIMARY_LIGHT)])
         st.configure("TCheckbutton", background=CARD, foreground=TEXT, focuscolor=CARD)
         st.map("TCheckbutton", background=[("active", CARD)])
         self._check_off, self._check_on = self._checkbox_images()
@@ -964,9 +982,11 @@ class ShieldPassVaultApp(tk.Tk):
             ttk.Button(btns, text="Delete forever", style="Danger.TButton",
                        command=self.delete_selected).pack(side="right")
         else:
-            ttk.Button(btns, text="Edit", style="Primary.TButton",
+            ttk.Button(btns, text="Edit", style="Primary.TButton", width=7,
                        command=self.edit_selected).pack(side="left")
-            ttk.Button(btns, text="Delete", style="Danger.TButton",
+            ttk.Button(btns, text="Clone", width=7,
+                       command=self.clone_selected).pack(side="left", padx=(8, 0))
+            ttk.Button(btns, text="Delete", style="Danger.TButton", width=7,
                        command=self.delete_selected).pack(side="right")
 
         # Everything above the buttons scrolls if it is taller than the panel.
@@ -1217,6 +1237,40 @@ class ShieldPassVaultApp(tk.Tk):
         if e:
             self.open_entry_dialog(e)
 
+    def clone_selected(self):
+        e = self._selected()
+        if e and not e.deleted:
+            self.open_entry_dialog(e, clone=True)
+
+    def _copy_shortcut(self, what, event):
+        """Ctrl+C / Ctrl+U / Ctrl+T: copy from the selected item. Text fields keep
+        their normal Ctrl+C."""
+        if isinstance(event.widget, (tk.Entry, ttk.Entry, tk.Text)) or self.page != "vault" \
+                or not self.vault or self.vault.locked or not self.selected_id:
+            return None
+        e = self.vault.get(self.selected_id)
+        if what == "password":
+            value = {"login": e.password, "card": e.card.get("number", "")}.get(e.type, "")
+            label = "Card number" if e.type == "card" else "Password"
+            if value:
+                self._copy(value, secret=True, what=label)
+            else:
+                self.set_status("This item has no password")
+        elif what == "username":
+            value = {"login": e.username, "card": e.card.get("cardholder", ""),
+                     "identity": e.identity.get("username") or e.identity.get("email", "")
+                     }.get(e.type, "")
+            if value:
+                self._copy(value)
+            else:
+                self.set_status("This item has no username")
+        else:
+            try:
+                self._copy(totp_code(parse_totp(e.totp)), secret=True, what="Code")
+            except VaultError:
+                self.set_status("This item has no authenticator key")
+        return "break"
+
     def delete_selected(self):
         """Move the selected item to the trash, or delete it for good if it is there."""
         e = self._selected()
@@ -1348,17 +1402,21 @@ class ShieldPassVaultApp(tk.Tk):
 
     # ---- add / edit dialog ----------------------------------------------
 
-    def open_entry_dialog(self, entry=None, item_type=None):
+    def open_entry_dialog(self, entry=None, item_type=None, clone=False):
+        """New item (entry None), edit `entry`, or a new copy of it (clone=True)."""
         if entry is not None and entry.deleted:
             return  # items in the trash are restored before they are edited
-        if entry is not None:
-            kind = entry.type
+        src = entry          # where the form's starting values come from
+        if clone:
+            entry = None     # saving makes a new item
+        if src is not None:
+            kind = src.type
         elif item_type:
             kind = item_type
         else:
             kind = self.filter[5:] if self.filter.startswith("type:") else "login"
         label = ITEM_TYPE_LABELS[kind].lower()
-        title = f"Edit {label}" if entry else f"New {label}"
+        title = f"Edit {label}" if entry else (f"Clone {label}" if clone else f"New {label}")
 
         dlg = tk.Toplevel(self)
         dlg.title(title)
@@ -1428,9 +1486,9 @@ class ShieldPassVaultApp(tk.Tk):
 
         # -- name and folder
         section("Item details")
-        name = text_input(body, "NAME *", entry.site if entry else "")
-        if entry:
-            start_folder = entry.folder
+        name = text_input(body, "NAME *", (src.site + (" - Clone" if clone else "")) if src else "")
+        if src:
+            start_folder = src.folder
         elif self.filter.startswith("folder:"):
             start_folder = self.filter[7:]
         else:
@@ -1444,11 +1502,18 @@ class ShieldPassVaultApp(tk.Tk):
         if kind == "login":
             section("Login")
             inputs["username"] = text_input(body, "USERNAME / EMAIL",
-                                            entry.username if entry else "")
-            pw = secret_input(body, "PASSWORD *", entry.password if entry else "", strength=True)
-            ttk.Button(body, text="Generate strong password", style="Small.TButton",
-                       command=lambda: pw.set(generate_password(16))).pack(anchor="w",
-                                                                           pady=(0, 10))
+                                            src.username if src else "")
+            pw = secret_input(body, "PASSWORD *", src.password if src else "", strength=True)
+            gen = tk.Frame(body, bg=CARD)
+            gen.pack(anchor="w", pady=(0, 10))
+            ttk.Button(gen, text="Generate password", style="Small.TButton",
+                       command=lambda: pw.set(generate_password(16))).pack(side="left")
+            ttk.Button(gen, text="Generate passphrase", style="Small.TButton",
+                       command=lambda: pw.set(generate_passphrase(5))).pack(side="left",
+                                                                           padx=(6, 0))
+            ttk.Button(gen, text="Generate username", style="Small.TButton",
+                       command=lambda: inputs["username"].set(generate_username("word"))
+                       ).pack(side="left", padx=(6, 0))
             totp_head = tk.Frame(body, bg=CARD)
             totp_head.pack(fill="x")
             caption(totp_head, "AUTHENTICATOR KEY (TOTP)")
@@ -1457,12 +1522,50 @@ class ShieldPassVaultApp(tk.Tk):
                                                                      anchor="e")
             totp = PasswordField(body, width=20)
             totp.pack(fill="x", pady=(2, 2))
-            totp.set(entry.totp if entry else "")
+            totp.set(src.totp if src else "")
+            scan_row = tk.Frame(body, bg=CARD)
+            scan_row.pack(fill="x", pady=(4, 4))
+            scan_btn = ttk.Button(scan_row, text="Scan QR code  ▾", style="Small.TButton")
+            scan_btn.pack(side="left")
+            scan_note = ttk.Label(scan_row, text="", style="Success.TLabel")
+            scan_note.pack(side="left", padx=(10, 0))
+
+            def scan(read):
+                scan_note.configure(text="")
+                try:
+                    cfg = self._busy(read)
+                except VaultError as exc:
+                    messagebox.showerror("Scan QR code", str(exc), parent=dlg)
+                    return
+                totp.set(cfg.uri())
+                if not name.get().strip() and cfg.issuer:
+                    name.set(cfg.issuer)
+                if not inputs["username"].get().strip() and cfg.account:
+                    inputs["username"].set(cfg.account)
+                scan_note.configure(text="Key read from the QR code")
+
+            def scan_file():
+                path = filedialog.askopenfilename(
+                    parent=dlg, title="Picture of the QR code",
+                    filetypes=[("Images", "*.png *.jpg *.jpeg *.bmp *.gif *.webp"),
+                               ("All files", "*")])
+                if path:
+                    scan(lambda: qr_reader.totp_from_image_file(path))
+
+            def scan_menu():
+                menu = self._menu()
+                menu.add_command(label="From image file...", command=scan_file)
+                menu.add_command(label="From clipboard (screenshot)",
+                                 command=lambda: scan(qr_reader.totp_from_clipboard))
+                menu.tk_popup(scan_btn.winfo_rootx(),
+                              scan_btn.winfo_rooty() + scan_btn.winfo_height())
+            scan_btn.configure(command=scan_menu)
             hint(body, "The setup key a site shows when you turn on two-step verification "
-                       "with an authenticator app. Leave empty if the site has none.")
-            inputs["url"] = text_input(body, "WEBSITE", entry.url if entry else "")
+                       "with an authenticator app: paste it, or scan its QR code from a "
+                       "screenshot. Leave empty if the site has none.")
+            inputs["url"] = text_input(body, "WEBSITE", src.url if src else "")
         elif kind == "card":
-            c = entry.card if entry else {}
+            c = src.card if src else {}
             section("Card")
             inputs["cardholder"] = text_input(body, "CARDHOLDER NAME", c.get("cardholder", ""))
             number = secret_input(body, "NUMBER", c.get("number", ""))
@@ -1476,7 +1579,7 @@ class ShieldPassVaultApp(tk.Tk):
             code = secret_input(right, "SECURITY CODE (CVV)", c.get("code", ""))
             hint(body, "Leave the brand empty to detect it from the number.")
         elif kind == "identity":
-            i = entry.identity if entry else {}
+            i = src.identity if src else {}
             section("Personal details")
             left, right = columns()
             inputs["title"] = choice(left, "TITLE", ("", "Mr", "Mrs", "Ms", "Mx", "Dr"),
@@ -1514,8 +1617,8 @@ class ShieldPassVaultApp(tk.Tk):
                         highlightbackground=BORDER, highlightcolor=PRIMARY, font=font(10),
                         padx=6, pady=6, wrap="word", width=10)
         notes.pack(fill="x", pady=(0, 10))
-        if entry:
-            notes.insert("1.0", entry.notes)
+        if src:
+            notes.insert("1.0", src.notes)
 
         # -- custom fields
         section("Custom fields")
@@ -1556,7 +1659,7 @@ class ShieldPassVaultApp(tk.Tk):
             scroll.bind_wheel(row)
             return name_entry
 
-        for f in (entry.fields if entry else []):
+        for f in (src.fields if src else []):
             add_field(f["type"], f["name"], f["value"])
         adders = tk.Frame(body, bg=CARD)
         adders.pack(fill="x", pady=(0, 10))
@@ -1568,7 +1671,7 @@ class ShieldPassVaultApp(tk.Tk):
         hint(body, "Extra details you want to keep with this item, such as a PIN or a "
                    "security question. Hidden fields are masked like passwords.")
 
-        favorite = tk.BooleanVar(value=entry.favorite if entry else False)
+        favorite = tk.BooleanVar(value=src.favorite if src else False)
         ttk.Checkbutton(body, text="Favorite", variable=favorite).pack(anchor="w")
 
         err = ttk.Label(footer, text="", style="Error.TLabel", wraplength=500)
@@ -1660,14 +1763,28 @@ class ShieldPassVaultApp(tk.Tk):
         box = card(page, padding=24)
         box.pack(fill="x")
 
+        mode = tk.StringVar(value="password")
+        tabs = tk.Frame(box, bg=CARD)
+        tabs.pack(anchor="w", pady=(0, 16))
+        tab_labels = {}
+        for key, label in (("password", "Password"), ("passphrase", "Passphrase"),
+                           ("username", "Username")):
+            t = tk.Label(tabs, text=label, font=font(10, "bold"), padx=18, pady=7,
+                         cursor="hand2", highlightthickness=1, highlightbackground=BORDER)
+            t.pack(side="left")
+            t.bind("<Button-1>", lambda _e, k=key: set_mode(k))
+            tab_labels[key] = t
+
         out_box = tk.Frame(box, bg=BG, highlightthickness=1, highlightbackground=BORDER,
                            padx=16, pady=14)
         out_box.pack(fill="x")
         self.gen_var = tk.StringVar()
-        tk.Label(out_box, textvariable=self.gen_var, bg=BG, fg=TEXT, font=mono(16),
+        tk.Label(out_box, textvariable=self.gen_var, bg=BG, fg=TEXT, font=mono(15),
                  anchor="w").pack(side="left", fill="x", expand=True)
         ttk.Button(out_box, text="Copy", style="Primary.TButton",
-                   command=lambda: self._copy(self.gen_var.get(), secret=True)).pack(side="right")
+                   command=lambda: self._copy(self.gen_var.get(),
+                                              secret=mode.get() != "username",
+                                              what=mode.get().capitalize())).pack(side="right")
         ttk.Button(out_box, text="Regenerate",
                    command=lambda: generate()).pack(side="right", padx=8)
 
@@ -1675,21 +1792,29 @@ class ShieldPassVaultApp(tk.Tk):
         meter.pack(fill="x", pady=(12, 0))
         self.gen_strength = ttk.Label(box, text="", style="Muted.TLabel")
         self.gen_strength.pack(anchor="w", pady=(4, 18))
-
         ttk.Label(box, text="OPTIONS", style="Caption.TLabel").pack(anchor="w", pady=(0, 6))
-        length = tk.IntVar(value=16)
-        row = ttk.Frame(box, style="Card.TFrame")
-        row.pack(fill="x", pady=(0, 8))
-        ttk.Label(row, text="Length").pack(side="left")
-        len_label = ttk.Label(row, text="16", width=4, font=font(10, "bold"))
-        ttk.Scale(row, from_=8, to=64, orient="horizontal", variable=length,
-                  command=lambda v: (length.set(int(float(v))),
-                                     len_label.configure(text=str(length.get())),
-                                     generate())).pack(side="left", fill="x", expand=True, padx=12)
-        len_label.pack(side="left")
+        options = tk.Frame(box, bg=CARD)
+        options.pack(fill="x")
 
+        def slider(parent, label, var, lo, hi):
+            row = ttk.Frame(parent, style="Card.TFrame")
+            row.pack(fill="x", pady=(0, 8))
+            ttk.Label(row, text=label, width=8).pack(side="left")
+            value = ttk.Label(row, text=str(var.get()), width=4, font=font(10, "bold"))
+            ttk.Scale(row, from_=lo, to=hi, orient="horizontal", variable=var,
+                      command=lambda v: (var.set(int(float(v))),
+                                         value.configure(text=str(var.get())),
+                                         generate())).pack(side="left", fill="x", expand=True,
+                                                           padx=12)
+            value.pack(side="left")
+
+        # Password options
+        panels = {"password": tk.Frame(options, bg=CARD), "passphrase": tk.Frame(options, bg=CARD),
+                  "username": tk.Frame(options, bg=CARD)}
+        length = tk.IntVar(value=16)
+        slider(panels["password"], "Length", length, 8, 64)
         opts = {}
-        grid = ttk.Frame(box, style="Card.TFrame")
+        grid = ttk.Frame(panels["password"], style="Card.TFrame")
         grid.pack(fill="x")
         for i, (key, label) in enumerate((("upper", "A-Z  uppercase"), ("lower", "a-z  lowercase"),
                                           ("digits", "0-9  numbers"), ("symbols", "!@#$%^&*  symbols"),
@@ -1700,29 +1825,99 @@ class ShieldPassVaultApp(tk.Tk):
                             command=lambda: generate()).grid(row=i // 2, column=i % 2,
                                                              sticky="w", pady=3, padx=(0, 40))
 
+        # Passphrase options
+        words = tk.IntVar(value=5)
+        slider(panels["passphrase"], "Words", words, 3, 12)
+        prow = tk.Frame(panels["passphrase"], bg=CARD)
+        prow.pack(fill="x")
+        ttk.Label(prow, text="Separator").pack(side="left")
+        separator = tk.StringVar(value="-")
+        ttk.Entry(prow, textvariable=separator, width=4).pack(side="left", padx=(12, 30))
+        separator.trace_add("write", lambda *_: generate())
+        capitalize = tk.BooleanVar(value=True)
+        number = tk.BooleanVar(value=True)
+        ttk.Checkbutton(prow, text="Capitalize", variable=capitalize,
+                        command=lambda: generate()).pack(side="left", padx=(0, 30))
+        ttk.Checkbutton(prow, text="Include a number", variable=number,
+                        command=lambda: generate()).pack(side="left")
+        auto_wrap(ttk.Label(panels["passphrase"], style="Muted.TLabel", justify="left",
+                            text="Random words from the EFF word list of 7,776 words. Easier "
+                                 "to type and remember than a password, and just as strong: "
+                                 "each word adds about 13 bits.")).pack(fill="x", pady=(10, 0))
+
+        # Username options
+        kind = tk.StringVar(value="word")
+        email = tk.StringVar()
+        domain = tk.StringVar()
+        u_number = tk.BooleanVar(value=True)
+        upanel = panels["username"]
+        for value, label, extra in (
+                ("word", "Random words, like lumpy.walrus42", None),
+                ("plus", "Plus-addressed email, like name+k3x9q2ab@gmail.com", email),
+                ("catchall", "Catch-all email at your own domain, like k3x9q2ab@example.com",
+                 domain)):
+            ttk.Radiobutton(upanel, text=label, value=value, variable=kind,
+                            command=lambda: generate()).pack(anchor="w", pady=3)
+            if extra is not None:
+                row = tk.Frame(upanel, bg=CARD)
+                row.pack(fill="x", padx=(26, 0), pady=(0, 6))
+                ttk.Label(row, text="Your email" if extra is email else "Your domain",
+                          style="Muted.TLabel", width=12).pack(side="left")
+                ttk.Entry(row, textvariable=extra, width=34).pack(side="left")
+                extra.trace_add("write", lambda *_: generate())
+        ttk.Checkbutton(upanel, text="Add a number to random words", variable=u_number,
+                        command=lambda: generate()).pack(anchor="w", pady=(6, 0))
+
         def generate():
+            m = mode.get()
             try:
-                pw = generate_password(length.get(), **{k: v.get() for k, v in opts.items()})
-            except ValueError as exc:
+                if m == "password":
+                    value = generate_password(length.get(),
+                                              **{k: v.get() for k, v in opts.items()})
+                elif m == "passphrase":
+                    value = generate_passphrase(words.get(), separator.get(), capitalize.get(),
+                                                number.get())
+                else:
+                    value = generate_username(kind.get(), email=email.get(),
+                                              domain=domain.get(), include_number=u_number.get())
+            except (ValueError, VaultError) as exc:
                 self.gen_var.set("")
                 self.gen_strength.configure(text=str(exc))
                 meter.delete("all")
                 return
-            self.gen_var.set(pw)
+            self.gen_var.set(value)
             draw_meter()
 
         def draw_meter():
             meter.delete("all")
-            pw = self.gen_var.get()
-            if not pw:
+            value = self.gen_var.get()
+            m = mode.get()
+            if not value or m == "username":
+                self.gen_strength.configure(text="")
                 return
-            s = check_strength(pw)
-            meter.create_rectangle(0, 0, meter.winfo_width() * (s.score + 1) / 5, 5,
-                                   fill=STRENGTH_COLOURS[s.score], width=0)
-            self.gen_strength.configure(text=f"{s.label} (~{s.entropy_bits:.0f} bits)")
+            if m == "passphrase":
+                bits = passphrase_entropy(words.get(), number.get())
+                score, label = strength_from_bits(bits)
+            else:
+                s = check_strength(value)
+                score, label, bits = s.score, s.label, s.entropy_bits
+            meter.create_rectangle(0, 0, meter.winfo_width() * (score + 1) / 5, 5,
+                                   fill=STRENGTH_COLOURS[score], width=0)
+            self.gen_strength.configure(text=f"{label} (~{bits:.0f} bits)")
+
+        def set_mode(key):
+            mode.set(key)
+            for k, t in tab_labels.items():
+                active = k == key
+                t.configure(bg=PRIMARY if active else CARD, fg="white" if active else PRIMARY,
+                            highlightbackground=PRIMARY if active else BORDER)
+            for k, p in panels.items():
+                p.pack_forget()
+            panels[key].pack(fill="x")
+            generate()
 
         meter.bind("<Configure>", lambda _e: draw_meter())
-        generate()
+        set_mode("password")
         return page
 
     # ---- reports page ---------------------------------------------------
@@ -1811,14 +2006,19 @@ class ShieldPassVaultApp(tk.Tk):
     # ---- settings page --------------------------------------------------
 
     def _build_settings_page(self, parent):
-        page = tk.Frame(parent, bg=BG, padx=20, pady=20)
+        outer = ScrollFrame(parent, bg=BG)  # scrolls on small screens
+        page = tk.Frame(outer.inner, bg=BG, padx=20, pady=20)
+        page.pack(fill="both", expand=True)
         ttk.Label(page, text="Settings", style="H1.TLabel").grid(row=0, column=0, columnspan=2,
                                                                  sticky="w", pady=(0, 14))
         page.columnconfigure(0, weight=1, uniform="settings")
         page.columnconfigure(1, weight=1, uniform="settings")
 
-        tab = card(page, padding=22)
-        tab.grid(row=1, column=0, sticky="nsew", padx=(0, 16))
+        left = tk.Frame(page, bg=BG)
+        left.grid(row=1, column=0, sticky="nsew", padx=(0, 16))
+        self._build_timeout_card(left).pack(fill="x")
+        tab = card(left, padding=22)
+        tab.pack(fill="x", pady=(16, 0))
         ttk.Label(tab, text="Change master password", style="CardTitle.TLabel").pack(anchor="w")
         ttk.Label(tab, text="CURRENT MASTER PASSWORD", style="Caption.TLabel").pack(
             anchor="w", pady=(14, 2))
@@ -1871,18 +2071,114 @@ class ShieldPassVaultApp(tk.Tk):
         ttk.Button(backup_btns, text="Import backup...", command=self.import_backup).pack(
             side="left", padx=8)
 
+        other = card(right, padding=22)
+        other.pack(fill="x", pady=(16, 0))
+        ttk.Label(other, text="Import from another app", style="CardTitle.TLabel").pack(anchor="w")
+        auto_wrap(ttk.Label(other, text=(
+            "Bring in your items from Bitwarden (JSON or CSV), Chrome, Edge, Firefox, "
+            "LastPass, or any CSV file whose first row names the columns (1Password, "
+            "KeePassXC and others). Export from that app first. The export file holds your "
+            "passwords in plain text, so delete it afterwards."),
+            style="Muted.TLabel", justify="left")).pack(anchor="w", fill="x", pady=(10, 14))
+        ttk.Button(other, text="Import from file...", command=self.import_other).pack(anchor="w")
+
         about = card(right, padding=22)
         about.pack(fill="x", pady=(16, 0))
         ttk.Label(about, text="Security", style="CardTitle.TLabel").pack(anchor="w")
         auto_wrap(ttk.Label(about, text=(f"AES-256-GCM encryption, scrypt key derivation "
-                               f"(N=2^15, r=8, p=1).\nAuto-lock after {AUTO_LOCK_SECONDS // 60} "
-                               f"minutes, clipboard cleared after {CLIPBOARD_CLEAR_SECONDS}s.\n"
-                               f"Deleted items stay in the trash for {TRASH_DAYS} days.\n"
-                               f"Shortcuts: Ctrl+F search, Ctrl+N new item, Ctrl+L lock.\n\n"
+                               f"(N=2^15, r=8, p=1).\n"
+                               f"Deleted items stay in the trash for {TRASH_DAYS} days.\n\n"
+                               f"Shortcuts: Ctrl+F search, Ctrl+N new item, Ctrl+L lock, "
+                               f"Ctrl+C copy password, Ctrl+U copy username, Ctrl+T copy "
+                               f"2FA code.\n\n"
                                f"Version {APP_VERSION}\n"
                                f"Vault file: {display_path(VAULT_PATH)}"),
                   style="Muted.TLabel", justify="left")).pack(anchor="w", fill="x", pady=(10, 0))
-        return page
+        outer.bind_wheel(page)
+        return outer
+
+    AUTO_LOCK_LABELS = {1: "1 minute", 2: "2 minutes", 5: "5 minutes", 15: "15 minutes",
+                        30: "30 minutes", 60: "1 hour", 240: "4 hours", 0: "Never"}
+    CLIPBOARD_LABELS = {10: "10 seconds", 20: "20 seconds", 30: "30 seconds", 60: "1 minute",
+                        120: "2 minutes", 0: "Never"}
+
+    def _build_timeout_card(self, parent):
+        box = card(parent, padding=22)
+        ttk.Label(box, text="Vault timeout", style="CardTitle.TLabel").pack(anchor="w")
+        settings = self.vault.settings
+        choices = []
+        for key, caption, labels in (
+                ("auto_lock_minutes", "LOCK THE VAULT AFTER NO ACTIVITY FOR",
+                 self.AUTO_LOCK_LABELS),
+                ("clipboard_seconds", "CLEAR COPIED PASSWORDS AND CODES AFTER",
+                 self.CLIPBOARD_LABELS)):
+            ttk.Label(box, text=caption, style="Caption.TLabel").pack(anchor="w", pady=(14, 2))
+            var = tk.StringVar(value=labels[settings[key]])
+            combo = ttk.Combobox(box, textvariable=var, values=list(labels.values()),
+                                 state="readonly")
+            combo.pack(fill="x")
+            choices.append((key, var, labels))
+            combo.bind("<<ComboboxSelected>>", lambda _e: save())
+        minimize = tk.BooleanVar(value=settings["lock_on_minimize"])
+        ttk.Checkbutton(box, text="Lock when the window is minimised", variable=minimize,
+                        command=lambda: save()).pack(anchor="w", pady=(14, 0))
+        note = ttk.Label(box, text="", style="Muted.TLabel")
+        note.pack(anchor="w", pady=(8, 0))
+
+        def save():
+            changes = {key: next(k for k, v in labels.items() if v == var.get())
+                       for key, var, labels in choices}
+            changes["lock_on_minimize"] = minimize.get()
+            try:
+                self.vault.update_settings(**changes)
+            except (VaultError, OSError) as exc:
+                note.configure(text=str(exc), style="Error.TLabel")
+                return
+            warn = changes["auto_lock_minutes"] == 0 or changes["clipboard_seconds"] == 0
+            note.configure(text=("Saved. \"Never\" is less safe: lock the vault yourself."
+                                 if warn else "Saved."),
+                           style="Muted.TLabel")
+            self.set_status("Settings saved")
+        return box
+
+    # ---- import from other apps -----------------------------------------
+
+    def import_other(self):
+        path = filedialog.askopenfilename(
+            parent=self, title="Import from another password manager",
+            filetypes=[("Password exports", "*.csv *.json"), ("CSV files", "*.csv"),
+                       ("JSON files", "*.json"), ("All files", "*")])
+        if not path:
+            return
+        try:
+            result = self._busy(lambda: read_import_file(path))
+        except VaultError as exc:
+            messagebox.showerror(APP_NAME, str(exc), parent=self)
+            return
+        n = len(result.entries)
+        msg = f"Found {n} item{'s' if n != 1 else ''} in this {result.source} export."
+        if result.warnings:
+            shown = result.warnings[:8]
+            msg += (f"\n\n{len(result.warnings)} problem{'s' if len(result.warnings) != 1 else ''}"
+                    ":\n• " + "\n• ".join(shown) + ("\n• …" if len(result.warnings) > 8 else ""))
+        if not messagebox.askyesno(APP_NAME, msg + "\n\nImport these items?", parent=self):
+            return
+        try:
+            added, skipped = self.vault.import_entries(result.entries, match_logins=True)
+        except (VaultError, OSError) as exc:
+            messagebox.showerror(APP_NAME, str(exc), parent=self)
+            return
+        done = f"Imported {added} item{'s' if added != 1 else ''}"
+        if skipped:
+            done += f", skipped {skipped} already in the vault"
+        self.set_status(done)
+        if messagebox.askyesno(APP_NAME, done + ".\n\nThe export file holds your passwords in "
+                               "plain text. Delete it now?\n\n" + path, parent=self):
+            try:
+                os.remove(path)
+                self.set_status(done + ". Export file deleted")
+            except OSError as exc:
+                messagebox.showerror(APP_NAME, f"Could not delete the file: {exc}", parent=self)
 
     # ---- encrypted backup -----------------------------------------------
 
@@ -1997,8 +2293,13 @@ class ShieldPassVaultApp(tk.Tk):
             self._clipboard_value = value
             if self._clipboard_job:
                 self.after_cancel(self._clipboard_job)
-            self._clipboard_job = self.after(CLIPBOARD_CLEAR_SECONDS * 1000, self._wipe_clipboard)
-            self.set_status(f"{what} copied. Clipboard clears in {CLIPBOARD_CLEAR_SECONDS}s")
+            seconds = self.vault.settings["clipboard_seconds"] if self.vault else 20
+            if seconds:
+                self._clipboard_job = self.after(seconds * 1000, self._wipe_clipboard)
+                self.set_status(f"{what} copied. Clipboard clears in {seconds}s")
+            else:
+                self._clipboard_value = None
+                self.set_status(f"{what} copied")
         else:
             self.set_status("Copied")
 
@@ -2038,9 +2339,20 @@ class ShieldPassVaultApp(tk.Tk):
     def _touch(self, _event=None):
         self.last_activity = time.time()
 
+    def _on_unmap(self, event):
+        """Lock when the window is minimised, if the user asked for that."""
+        if event.widget is self and self.vault and not self.vault.locked and \
+                self.vault.settings["lock_on_minimize"]:
+            self.after(50, lambda: self.state() == "iconic" and self.vault and self.lock(
+                "Locked because the window was minimised."))
+
     def _auto_lock_tick(self):
+        if self.vault and not self.vault.locked and self.vault.settings["lock_on_minimize"] \
+                and self.state() == "iconic":
+            self.lock("Locked because the window was minimised.")
         if self.vault and not self.vault.locked and \
-                time.time() - self.last_activity > AUTO_LOCK_SECONDS:
+                self.vault.settings["auto_lock_minutes"] and \
+                time.time() - self.last_activity > self.vault.settings["auto_lock_minutes"] * 60:
             self.lock("Locked automatically after inactivity.")
         self.after(1000, self._auto_lock_tick)
 
@@ -2071,6 +2383,13 @@ def main():
     if "--version" in sys.argv[1:]:
         print(f"{APP_NAME} {APP_VERSION}")
         return
+    if "--self-test" in sys.argv[1:]:
+        # Used by the release builds: fails unless every bundled part loads.
+        from vault_core import wordlist
+        ok = qr_reader.QR_AVAILABLE and len(wordlist()) == 7776 and \
+            os.path.isfile(os.path.join(ASSETS_DIR, "logo_256.png"))
+        print("self-test", "ok" if ok else "FAILED", f"(qr={qr_reader.QR_AVAILABLE})")
+        sys.exit(0 if ok else 1)
     try:
         app = ShieldPassVaultApp()
     except tk.TclError as exc:
