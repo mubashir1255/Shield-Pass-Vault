@@ -18,7 +18,8 @@ single master password using **scrypt**. The master password itself is never sto
 | Password manager | Add, edit, delete, search items (name, username, website, password, notes) |
 | Clean three-pane layout | Light blue-and-white theme: filters on the left, item list in the middle, item details on the right |
 | Item details | Copy username/password, show/hide password, open the website, strength and "reused" labels |
-| Favorites and filters | Star items; filter by All items, Favorites, Weak passwords, Reused passwords |
+| Built-in authenticator | Stores each site's 2FA key and shows the current 6- or 8-digit code with a countdown; Copy code clears the clipboard after 20 s |
+| Favorites and filters | Star items; filter by All items, Favorites, Authenticator, Weak passwords, Reused passwords |
 | Keyboard shortcuts | Ctrl+F search, Ctrl+N new item, Ctrl+L lock, ↑/↓ move through items, Delete removes the selected item |
 | Password generator | Cryptographically secure (`secrets` module), configurable length and character sets |
 | Strength meter | Live strength bar with entropy estimate and improvement tips |
@@ -67,6 +68,37 @@ Example vault file:
 }
 ```
 
+## Built-in authenticator (TOTP)
+
+Items can hold the two-factor key a website gives you when you turn on 2FA. Paste it into
+**Authenticator key (TOTP)** in the New/Edit item window, either as the Base32 key (spaces,
+lowercase and missing `=` padding are fine) or as the `otpauth://totp/...` link behind the QR
+code. The item's details then show the current code, a countdown ring that turns red for
+the last 5 seconds, and **Copy code**. Items with a key get a **2FA** badge and their own
+**Authenticator** filter.
+
+### How TOTP works
+
+The website and the app share one secret key. Every 30 seconds, both sides turn the key
+and the current time into the same short code, so the code proves you hold the key
+without ever sending it:
+
+```
+ counter = floor(current Unix time / 30)
+ HMAC-SHA1(shared secret, counter as 8 bytes) ──► 20-byte hash
+ dynamic truncation: 4 bytes from an offset given by the hash's last byte
+ code = that number mod 10^6  ──►  6 digits, e.g. 287 082
+```
+
+This is RFC 6238 (TOTP) built on RFC 4226 (HOTP), written with Python's `hmac`, `hashlib`
+and `struct` modules only. SHA-256 and SHA-512 keys, 8-digit codes and other periods work
+when the `otpauth://` link asks for them. Counter-based (HOTP) keys are refused.
+
+Keys are stored only inside the encrypted vault and encrypted backups, never in plain text.
+Keeping 2FA codes in the same vault as the passwords is convenient, but it means anyone who
+unlocks the vault has both factors. For your most important accounts (email, bank),
+consider a separate authenticator app.
+
 ## Encrypted backup (export / import)
 
 In **Settings → Encrypted backup**:
@@ -108,21 +140,24 @@ environment variable to store it somewhere else.
 python -m unittest -v
 ```
 
-29 tests cover encryption round-trips, wrong-password rejection, tamper detection,
+43 tests cover encryption round-trips, wrong-password rejection, tamper detection,
 no plaintext on disk, nonce freshness, editing/deleting/searching, master password change
 (including a failed save), locking, the weak/reused report, the password generator, the
-strength checker, the login lockout (including surviving a restart) and encrypted
-export/import (round-trip, wrong password, tampering, duplicate skipping) and favorites.
+strength checker, the login lockout (including surviving a restart), encrypted
+export/import (round-trip, wrong password, tampering, duplicate skipping), favorites, and
+the authenticator: every RFC 6238 Appendix B test vector for SHA-1, SHA-256 and SHA-512,
+key and link parsing, rejection of invalid keys, and keys staying encrypted on disk and in
+backups.
 
 ## Project structure
 
 ```
 ShieldPassVault/
 ├── app.py            # Tkinter GUI: unlock, vault, generator, reports, settings, backup
-├── vault_core.py     # Security core: scrypt, AES-GCM, vault storage, backup, generator, strength checker
+├── vault_core.py     # Security core: scrypt, AES-GCM, vault storage, backup, TOTP, generator, strength checker
 ├── test_vault.py     # Unit tests for the security core
 ├── requirements.txt
-├── assets/          # logo images (window icon, unlock screen, header)
+├── assets/           # logo images (window icon, unlock screen, header)
 └── docs/screenshots/
 ```
 
@@ -131,13 +166,15 @@ so it can be tested and reviewed on its own.
 
 ## Screenshots
 
-| Create vault | Unlock |
+| Authenticator | Unlock |
 |---|---|
-| ![Create vault](docs/screenshots/setup.png) | ![Unlock](docs/screenshots/unlock.png) |
-| **Edit item** | **Password generator** |
-| ![Edit item](docs/screenshots/item_dialog.png) | ![Generator](docs/screenshots/generator.png) |
-| **Reports** | **Settings** |
-| ![Reports](docs/screenshots/reports.png) | ![Settings](docs/screenshots/settings.png) |
+| ![Authenticator](docs/screenshots/authenticator.png) | ![Unlock](docs/screenshots/unlock.png) |
+| **Create vault** | **Edit item** |
+| ![Create vault](docs/screenshots/setup.png) | ![Edit item](docs/screenshots/item_dialog.png) |
+| **Password generator** | **Reports** |
+| ![Generator](docs/screenshots/generator.png) | ![Reports](docs/screenshots/reports.png) |
+| **Settings** | |
+| ![Settings](docs/screenshots/settings.png) | |
 
 ## Limitations and possible improvements
 
@@ -147,5 +184,8 @@ so it can be tested and reviewed on its own.
   guessing through the app. Someone with a copy of `vault.json` can skip it; against
   them, the slow scrypt key derivation is what protects the vault.
 - Single-user, single-device: no sync or cloud backup.
-- Possible extensions: two-factor unlock (TOTP), breach check
+- Vaults and backups saved by this version can't be opened by older versions of the app,
+  because older versions don't know the new item fields (favorites, authenticator keys).
+  Newer versions open older vaults without any problem.
+- Possible extensions: a second factor for unlocking the vault itself, breach check
   against the Have I Been Pwned k-anonymity API, browser autofill.
