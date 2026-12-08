@@ -26,6 +26,7 @@ DATA_DIR = os.environ.get("SHIELD_VAULT_DIR",
                           os.path.join(os.path.expanduser("~"), ".shield_passvault"))
 VAULT_PATH = os.path.join(DATA_DIR, "vault.json")
 GUARD_PATH = os.path.join(DATA_DIR, "login_guard.json")
+ASSETS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
 
 AUTO_LOCK_SECONDS = 5 * 60      # lock after 5 minutes without activity
 CLIPBOARD_CLEAR_SECONDS = 20    # wipe copied passwords from clipboard
@@ -266,6 +267,9 @@ class ShieldPassVaultApp(tk.Tk):
         super().__init__()
         _pick_fonts(self)
         self.title(APP_NAME)
+        self._images = self._load_images()
+        if "logo_256" in self._images:
+            self.iconphoto(True, self._images["logo_256"], self._images["logo_64"])
         self.geometry("1100x680")
         self.minsize(960, 600)
         self.configure(bg=BG)
@@ -379,6 +383,24 @@ class ShieldPassVaultApp(tk.Tk):
                 on.put("white", (x + dx, y + dy))
         return off, on
 
+    def _load_images(self):
+        """Load the logo PNGs from assets/. Missing files fall back to a drawn shield."""
+        images = {}
+        for name in ("logo_256", "logo_64", "logo_white_32", "logo_faded_48"):
+            try:
+                images[name] = tk.PhotoImage(file=os.path.join(ASSETS_DIR, f"{name}.png"))
+            except tk.TclError:
+                pass
+        return images
+
+    def _logo(self, parent, name, bg, size, fill, hole):
+        """The logo as a label, or a drawn shield if its image could not be loaded."""
+        if name in self._images:
+            return tk.Label(parent, image=self._images[name], bg=bg, bd=0)
+        c = tk.Canvas(parent, width=size + 2, height=size + 6, bg=bg, highlightthickness=0)
+        draw_shield(c, 1, 1, size, fill, hole)
+        return c
+
     def _clear(self):
         self._hide_toast()
         for w in self.container.winfo_children():
@@ -394,9 +416,7 @@ class ShieldPassVaultApp(tk.Tk):
         wrap = tk.Frame(self.container, bg=BG)
         wrap.place(relx=0.5, rely=0.47, anchor="center")
 
-        logo = tk.Canvas(wrap, width=56, height=60, bg=BG, highlightthickness=0)
-        draw_shield(logo, 2, 2, 54, PRIMARY, BG)
-        logo.pack()
+        self._logo(wrap, "logo_64", BG, 54, PRIMARY, BG).pack()
         ttk.Label(wrap, text=APP_NAME, style="H1.TLabel").pack(pady=(10, 2))
         sub = ("Create a master password to set up your vault." if first_run
                else "Your vault is locked. Verify your master password to continue.")
@@ -470,9 +490,8 @@ class ShieldPassVaultApp(tk.Tk):
         header = tk.Frame(self.container, bg=PRIMARY, height=56)
         header.pack(fill="x")
         header.pack_propagate(False)
-        logo = tk.Canvas(header, width=30, height=32, bg=PRIMARY, highlightthickness=0)
-        draw_shield(logo, 1, 1, 28, "white", PRIMARY)
-        logo.pack(side="left", padx=(20, 8))
+        self._logo(header, "logo_white_32", PRIMARY, 28, "white", PRIMARY).pack(
+            side="left", padx=(20, 8))
         tk.Label(header, text=APP_NAME, bg=PRIMARY, fg="white",
                  font=font(13, "bold")).pack(side="left", padx=(0, 28))
 
@@ -707,9 +726,7 @@ class ShieldPassVaultApp(tk.Tk):
         if e is None:
             empty = tk.Frame(d, bg=CARD)
             empty.place(relx=0.5, rely=0.45, anchor="center")
-            logo = tk.Canvas(empty, width=46, height=50, bg=CARD, highlightthickness=0)
-            draw_shield(logo, 2, 2, 44, PRIMARY_LIGHT, CARD)
-            logo.pack()
+            self._logo(empty, "logo_faded_48", CARD, 44, PRIMARY_LIGHT, CARD).pack()
             ttk.Label(empty, text="Select an item to view it", style="Muted.TLabel").pack(pady=8)
             return
 

@@ -1,4 +1,6 @@
-# 🛡 Shield PassVault
+<p align="center"><img src="assets/logo_256.png" width="96" alt="Shield PassVault logo"></p>
+
+# Shield PassVault
 
 A secure, offline desktop password manager written in Python (Tkinter GUI).
 All saved passwords are encrypted with **AES-256-GCM** under a key derived from a
@@ -120,6 +122,7 @@ ShieldPassVault/
 ├── vault_core.py     # Security core: scrypt, AES-GCM, vault storage, backup, generator, strength checker
 ├── test_vault.py     # Unit tests for the security core
 ├── requirements.txt
+├── assets/          # logo images (window icon, unlock screen, header)
 └── docs/screenshots/
 ```
 
