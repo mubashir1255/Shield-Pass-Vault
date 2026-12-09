@@ -12,3 +12,9 @@ build/
 dist/
 *.spec
 *.deb
+
+# Flatpak builds
+build-dir/
+.flatpak-builder/
+repo/
+*.flatpak
