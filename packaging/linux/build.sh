@@ -59,7 +59,7 @@ Installed-Size: $SIZE_KB
 Depends: libc6 (>= $LIBC)
 Section: utils
 Priority: optional
-Homepage: https://github.com/mubashir1255/Shield-Pass-Vault
+Homepage: https://github.com/mubashir1255/ShieldPassVault
 Description: Offline password manager with a built-in authenticator
  Shield PassVault keeps passwords and two-factor (TOTP) keys in one file
  encrypted with AES-256-GCM under a scrypt-derived key. It works fully

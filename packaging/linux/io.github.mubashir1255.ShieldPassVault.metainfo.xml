@@ -36,46 +36,46 @@
     <binary>shield-passvault</binary>
   </provides>
 
-  <url type="homepage">https://github.com/mubashir1255/Shield-Pass-Vault</url>
-  <url type="bugtracker">https://github.com/mubashir1255/Shield-Pass-Vault/issues</url>
-  <url type="vcs-browser">https://github.com/mubashir1255/Shield-Pass-Vault</url>
+  <url type="homepage">https://github.com/mubashir1255/ShieldPassVault</url>
+  <url type="bugtracker">https://github.com/mubashir1255/ShieldPassVault/issues</url>
+  <url type="vcs-browser">https://github.com/mubashir1255/ShieldPassVault</url>
 
   <screenshots>
     <screenshot type="default">
       <caption>Your vault: logins, cards, identities and notes in folders</caption>
-      <image>https://raw.githubusercontent.com/mubashir1255/Shield-Pass-Vault/main/docs/screenshots/main.png</image>
+      <image>https://raw.githubusercontent.com/mubashir1255/ShieldPassVault/v1.1.1/docs/screenshots/main.png</image>
     </screenshot>
     <screenshot>
       <caption>Built-in authenticator: live 2FA codes with a countdown</caption>
-      <image>https://raw.githubusercontent.com/mubashir1255/Shield-Pass-Vault/main/docs/screenshots/authenticator.png</image>
+      <image>https://raw.githubusercontent.com/mubashir1255/ShieldPassVault/v1.1.1/docs/screenshots/authenticator.png</image>
     </screenshot>
     <screenshot>
       <caption>Add a 2FA key by scanning its QR code from a screenshot</caption>
-      <image>https://raw.githubusercontent.com/mubashir1255/Shield-Pass-Vault/main/docs/screenshots/qr_scan.png</image>
+      <image>https://raw.githubusercontent.com/mubashir1255/ShieldPassVault/v1.1.1/docs/screenshots/qr_scan.png</image>
     </screenshot>
     <screenshot>
       <caption>Payment cards with hidden number and security code</caption>
-      <image>https://raw.githubusercontent.com/mubashir1255/Shield-Pass-Vault/main/docs/screenshots/card.png</image>
+      <image>https://raw.githubusercontent.com/mubashir1255/ShieldPassVault/v1.1.1/docs/screenshots/card.png</image>
     </screenshot>
     <screenshot>
       <caption>Identities with contact details and documents</caption>
-      <image>https://raw.githubusercontent.com/mubashir1255/Shield-Pass-Vault/main/docs/screenshots/identity.png</image>
+      <image>https://raw.githubusercontent.com/mubashir1255/ShieldPassVault/v1.1.1/docs/screenshots/identity.png</image>
     </screenshot>
     <screenshot>
       <caption>Password, passphrase and username generator</caption>
-      <image>https://raw.githubusercontent.com/mubashir1255/Shield-Pass-Vault/main/docs/screenshots/passphrase.png</image>
+      <image>https://raw.githubusercontent.com/mubashir1255/ShieldPassVault/v1.1.1/docs/screenshots/passphrase.png</image>
     </screenshot>
     <screenshot>
       <caption>Vault timeout, encrypted backups and import from other apps</caption>
-      <image>https://raw.githubusercontent.com/mubashir1255/Shield-Pass-Vault/main/docs/screenshots/settings.png</image>
+      <image>https://raw.githubusercontent.com/mubashir1255/ShieldPassVault/v1.1.1/docs/screenshots/settings.png</image>
     </screenshot>
     <screenshot>
       <caption>Reports on weak and reused passwords</caption>
-      <image>https://raw.githubusercontent.com/mubashir1255/Shield-Pass-Vault/main/docs/screenshots/reports.png</image>
+      <image>https://raw.githubusercontent.com/mubashir1255/ShieldPassVault/v1.1.1/docs/screenshots/reports.png</image>
     </screenshot>
     <screenshot>
       <caption>Deleted items can be restored from the trash</caption>
-      <image>https://raw.githubusercontent.com/mubashir1255/Shield-Pass-Vault/main/docs/screenshots/trash.png</image>
+      <image>https://raw.githubusercontent.com/mubashir1255/ShieldPassVault/v1.1.1/docs/screenshots/trash.png</image>
     </screenshot>
   </screenshots>
 
@@ -95,6 +95,11 @@
   <content_rating type="oars-1.1"/>
 
   <releases>
+    <release version="1.1.1" date="2026-12-09">
+      <description>
+        <p>Ready for Flathub: the app is now available as a Flatpak, the store page has screenshots of every feature, and the authenticator is shown in action.</p>
+      </description>
+    </release>
     <release version="1.1.0" date="2026-12-08">
       <description>
         <p>New item types (cards, identities and secure notes), folders, a trash with restore, custom fields and password history. Passphrase and username generators, import from other password managers, scanning authenticator QR codes, clone, more keyboard shortcuts, and settings for auto-lock and clipboard times. Clearer app icon and store information.</p>

@@ -27,7 +27,7 @@ from importers import read_import_file
 import qr_reader
 
 APP_NAME = "Shield PassVault"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 # Donation page shown in Settings as "Support this project". Empty: no link.
 DONATE_URL = ""
 DATA_DIR = os.environ.get("SHIELD_VAULT_DIR",
