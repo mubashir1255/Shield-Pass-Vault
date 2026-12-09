@@ -30,31 +30,52 @@
     </ul>
   </description>
 
-  <launchable type="desktop-id">shield-passvault.desktop</launchable>
-  <icon type="stock">shield-passvault</icon>
+  <launchable type="desktop-id">io.github.mubashir1255.ShieldPassVault.desktop</launchable>
+  <icon type="stock">io.github.mubashir1255.ShieldPassVault</icon>
   <provides>
     <binary>shield-passvault</binary>
   </provides>
 
   <url type="homepage">https://github.com/mubashir1255/Shield-Pass-Vault</url>
   <url type="bugtracker">https://github.com/mubashir1255/Shield-Pass-Vault/issues</url>
+  <url type="vcs-browser">https://github.com/mubashir1255/Shield-Pass-Vault</url>
 
   <screenshots>
     <screenshot type="default">
-      <caption>Your vault with a live 2FA code</caption>
+      <caption>Your vault: logins, cards, identities and notes in folders</caption>
       <image>https://raw.githubusercontent.com/mubashir1255/Shield-Pass-Vault/main/docs/screenshots/main.png</image>
     </screenshot>
     <screenshot>
-      <caption>Items with a 2FA key</caption>
+      <caption>Built-in authenticator: live 2FA codes with a countdown</caption>
       <image>https://raw.githubusercontent.com/mubashir1255/Shield-Pass-Vault/main/docs/screenshots/authenticator.png</image>
     </screenshot>
     <screenshot>
-      <caption>Password generator</caption>
-      <image>https://raw.githubusercontent.com/mubashir1255/Shield-Pass-Vault/main/docs/screenshots/generator.png</image>
+      <caption>Add a 2FA key by scanning its QR code from a screenshot</caption>
+      <image>https://raw.githubusercontent.com/mubashir1255/Shield-Pass-Vault/main/docs/screenshots/qr_scan.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Payment cards with hidden number and security code</caption>
+      <image>https://raw.githubusercontent.com/mubashir1255/Shield-Pass-Vault/main/docs/screenshots/card.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Identities with contact details and documents</caption>
+      <image>https://raw.githubusercontent.com/mubashir1255/Shield-Pass-Vault/main/docs/screenshots/identity.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Password, passphrase and username generator</caption>
+      <image>https://raw.githubusercontent.com/mubashir1255/Shield-Pass-Vault/main/docs/screenshots/passphrase.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Vault timeout, encrypted backups and import from other apps</caption>
+      <image>https://raw.githubusercontent.com/mubashir1255/Shield-Pass-Vault/main/docs/screenshots/settings.png</image>
     </screenshot>
     <screenshot>
       <caption>Reports on weak and reused passwords</caption>
       <image>https://raw.githubusercontent.com/mubashir1255/Shield-Pass-Vault/main/docs/screenshots/reports.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Deleted items can be restored from the trash</caption>
+      <image>https://raw.githubusercontent.com/mubashir1255/Shield-Pass-Vault/main/docs/screenshots/trash.png</image>
     </screenshot>
   </screenshots>
 

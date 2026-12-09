@@ -28,6 +28,8 @@ import qr_reader
 
 APP_NAME = "Shield PassVault"
 APP_VERSION = "1.1.0"
+# Donation page shown in Settings as "Support this project". Empty: no link.
+DONATE_URL = ""
 DATA_DIR = os.environ.get("SHIELD_VAULT_DIR",
                           os.path.join(os.path.expanduser("~"), ".shield_passvault"))
 VAULT_PATH = os.path.join(DATA_DIR, "vault.json")
@@ -2091,9 +2093,20 @@ class ShieldPassVaultApp(tk.Tk):
                                f"Shortcuts: Ctrl+F search, Ctrl+N new item, Ctrl+L lock, "
                                f"Ctrl+C copy password, Ctrl+U copy username, Ctrl+T copy "
                                f"2FA code.\n\n"
-                               f"Version {APP_VERSION}\n"
+                               f"Version {APP_VERSION}, made by Mubashir Fayyaz\n"
                                f"Vault file: {display_path(VAULT_PATH)}"),
                   style="Muted.TLabel", justify="left")).pack(anchor="w", fill="x", pady=(10, 0))
+        if DONATE_URL:
+            support = card(right, padding=22)
+            support.pack(fill="x", pady=(16, 0))
+            ttk.Label(support, text="Support this project", style="CardTitle.TLabel").pack(
+                anchor="w")
+            auto_wrap(ttk.Label(support, style="Muted.TLabel", justify="left", text=(
+                "Shield PassVault is free and always will be. If it is useful to you, you "
+                "can support its development. This opens the page in your browser; the "
+                "app itself never connects to the internet."))).pack(anchor="w", fill="x", pady=(10, 14))
+            ttk.Button(support, text="♥  Support this project", style="Primary.TButton",
+                       command=lambda: webbrowser.open(DONATE_URL)).pack(anchor="w")
         outer.bind_wheel(page)
         return outer
 
