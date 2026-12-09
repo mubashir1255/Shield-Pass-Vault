@@ -4,7 +4,7 @@
 
 <p align="center">
 A secure, offline desktop password manager with a built-in authenticator, written in Python.<br>
-Version 1.1.0 · MIT License
+Version 1.1.0 · MIT License · Made by <a href="https://github.com/mubashir1255">Mubashir Fayyaz</a>
 </p>
 
 Shield PassVault keeps your passwords, payment cards, identities, secure notes and two-factor
@@ -261,7 +261,15 @@ QR code. The item's details then show the current code, a countdown ring that tu
 for the last 5 seconds, and **Copy code**. Items with a key get a **2FA** badge in the list
 and appear under the **Authenticator** filter.
 
-![Authenticator filter with the current code in the item details](docs/screenshots/authenticator.png)
+![A 2FA code counting down: the ring turns red for the last 5 seconds, then a new code appears and is copied](docs/screenshots/2fa_demo.gif)
+
+*The code changes every 30 seconds. The ring turns red in the last 5 seconds, then the
+new code appears; **Copy code** puts it on the clipboard, which is cleared again
+afterwards.*
+
+| Scan the QR code instead of typing the key | Every item with a 2FA key in one list |
+|---|---|
+| ![Scanning a QR code fills in the key and the account](docs/screenshots/qr_scan.png) | ![Authenticator filter with the current code in the item details](docs/screenshots/authenticator.png) |
 
 ### How TOTP works
 
@@ -389,6 +397,8 @@ so it can be tested and reviewed on its own.
 | ![Card](docs/screenshots/card.png) | ![Identity](docs/screenshots/identity.png) |
 | **Trash** | **Edit item** |
 | ![Trash](docs/screenshots/trash.png) | ![Edit item](docs/screenshots/item_dialog.png) |
+| **Passphrase generator** | **Scan a 2FA QR code** |
+| ![Passphrase generator](docs/screenshots/passphrase.png) | ![QR scan](docs/screenshots/qr_scan.png) |
 | **Password generator** | **Reports** |
 | ![Generator](docs/screenshots/generator.png) | ![Reports](docs/screenshots/reports.png) |
 | **Settings** | |
@@ -408,6 +418,11 @@ so it can be tested and reviewed on its own.
 - Possible extensions: a second factor for unlocking the vault itself, a breach check
   against the Have I Been Pwned k-anonymity API, a dark theme, encrypted file attachments,
   browser autofill.
+
+## Author
+
+Shield PassVault is designed and built by **Mubashir Fayyaz**
+([@mubashir1255](https://github.com/mubashir1255)), Cybersecurity.
 
 ## License
 
