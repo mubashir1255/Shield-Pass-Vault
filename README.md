@@ -74,6 +74,21 @@ chmod +x ShieldPassVault-1.1.1-linux-x86_64
 ./ShieldPassVault-1.1.1-linux-x86_64
 ```
 
+### Flatpak (any Linux distribution)
+
+`ShieldPassVault-1.1.1-x86_64.flatpak` on the [releases page](https://github.com/mubashir1255/ShieldPassVault/releases/latest)
+works on any distribution with Flatpak (Zorin, Mint, Fedora, Pop!_OS, Debian…). Open it with
+your Software app, or run:
+
+```bash
+flatpak install --user ShieldPassVault-1.1.1-x86_64.flatpak
+flatpak run io.github.mubashir1255.ShieldPassVault
+```
+
+It runs in a sandbox with **no network access**, and can only see its own vault folder
+plus your Documents and Downloads (for backups, imports and QR code pictures). The
+runtime it needs is downloaded from Flathub automatically the first time.
+
 ### Building the Linux release yourself
 
 The build uses [PyInstaller](https://pyinstaller.org) and `dpkg-deb`:
