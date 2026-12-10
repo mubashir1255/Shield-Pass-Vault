@@ -146,12 +146,13 @@ def _bitwarden_json(text: str) -> ImportResult:
     if not isinstance(raw_folders, list):
         raise VaultError("The Bitwarden export has invalid folder data")
     folders = {f.get("id"): _s(f.get("name")) for f in raw_folders
-               if isinstance(f, dict)}
+               if isinstance(f, dict) and isinstance(f.get("id"), (str, int))}
     b = _Builder("Bitwarden (JSON)")
     for item in data["items"]:
         if not isinstance(item, dict):
             continue
-        kind = _BW_TYPES.get(item.get("type"))
+        item_type = item.get("type")
+        kind = _BW_TYPES.get(item_type) if type(item_type) is int else None
         name = _s(item.get("name"))
         if kind is None:
             b.warnings.append(f"{name or 'An item'}: skipped (type not supported)")
@@ -162,9 +163,11 @@ def _bitwarden_json(text: str) -> ImportResult:
             continue
         e = Entry(site=name, type=kind, notes=_raw(item.get("notes")),
                   favorite=bool(item.get("favorite")),
-                  folder=folders.get(item.get("folderId"), ""))
+                  folder=folders.get(item.get("folderId"), "")
+                  if isinstance(item.get("folderId"), (str, int)) else "")
         for f in raw_fields:
-            if isinstance(f, dict) and f.get("type") in _BW_FIELD_TYPES:
+            if (isinstance(f, dict) and type(f.get("type")) is int
+                    and f.get("type") in _BW_FIELD_TYPES):
                 e.fields.append({"name": _s(f.get("name")), "value": _raw(f.get("value")),
                                  "type": _BW_FIELD_TYPES[f["type"]]})
         if kind == "login":
