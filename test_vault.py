@@ -694,8 +694,8 @@ class ImportTests(unittest.TestCase):
         self.assertEqual(me.identity["passport"], "AB123")
         self.assertEqual(len(r.warnings), 1)
 
-    def test_malformed_bitwarden_nested_data_is_rejected_cleanly(self):
-        malformed = (
+    def test_malformed_bitwarden_nested_data_is_handled_cleanly(self):
+        malformed_items = (
             {"items": [{"type": 1, "name": "Login", "login": "not-an-object"}]},
             {"items": [{"type": 1, "name": "Login",
                         "login": {"uris": "not-a-list"}}]},
@@ -703,12 +703,16 @@ class ImportTests(unittest.TestCase):
             {"items": [{"type": 4, "name": "Identity", "identity": "not-an-object"}]},
             {"items": [{"type": 1, "name": "Login", "fields": "not-a-list",
                         "login": {}}]},
-            {"folders": "not-a-list", "items": []},
         )
-        for index, doc in enumerate(malformed):
+        for index, doc in enumerate(malformed_items):
             with self.subTest(index=index):
-                with self.assertRaises(VaultError):
-                    read_import_file(self.write("malformed.json", json.dumps(doc)))
+                result = read_import_file(self.write("malformed.json", json.dumps(doc)))
+                self.assertEqual(result.entries, [])
+                self.assertTrue(result.warnings)
+
+        with self.assertRaisesRegex(VaultError, "folder data"):
+            read_import_file(self.write("malformed.json",
+                                        json.dumps({"folders": "not-a-list", "items": []})))
 
     def test_encrypted_bitwarden_refused(self):
         with self.assertRaisesRegex(VaultError, "encrypted"):
