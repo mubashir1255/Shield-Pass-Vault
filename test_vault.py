@@ -42,6 +42,16 @@ class VaultTests(unittest.TestCase):
         self.assertEqual(len(v2.entries), 1)
         self.assertEqual(v2.entries[0].password, "s3cret!Pass")
 
+    def test_unsafe_vault_kdf_rejected_before_derivation(self):
+        Vault.create(self.path, MASTER)
+        doc = read_json(self.path)
+        doc["kdf"]["n"] = 2 ** 30
+        write_json(self.path, doc)
+        with mock.patch("vault_core.derive_key") as derive:
+            with self.assertRaisesRegex(VaultError, "key derivation"):
+                Vault.open(self.path, MASTER)
+            derive.assert_not_called()
+
     def test_wrong_password_rejected(self):
         Vault.create(self.path, MASTER)
         with self.assertRaises(WrongPasswordError):
@@ -231,6 +241,18 @@ class BackupTests(unittest.TestCase):
         with self.assertRaises(VaultError):
             self.vault.export_backup(self.backup, "short")
         self.assertFalse(os.path.exists(self.backup))
+
+    def test_unsafe_backup_kdf_rejected_before_derivation(self):
+        v = Vault.create(self.path, MASTER)
+        backup = os.path.join(self.dir.name, "backup.spvault")
+        v.export_backup(backup, "Backup-Pass-42!")
+        doc = read_json(backup)
+        doc["kdf"]["n"] = 2 ** 30
+        write_json(backup, doc)
+        with mock.patch("vault_core.derive_key") as derive:
+            with self.assertRaisesRegex(VaultError, "key derivation"):
+                read_backup(backup, "Backup-Pass-42!")
+            derive.assert_not_called()
 
     def test_vault_file_is_not_a_backup(self):
         with self.assertRaises(VaultError):
@@ -671,6 +693,22 @@ class ImportTests(unittest.TestCase):
         self.assertEqual((card.card["exp_month"], card.card["brand"]), ("04", "Visa"))
         self.assertEqual(me.identity["passport"], "AB123")
         self.assertEqual(len(r.warnings), 1)
+
+    def test_malformed_bitwarden_nested_data_is_rejected_cleanly(self):
+        malformed = (
+            {"items": [{"type": 1, "name": "Login", "login": "not-an-object"}]},
+            {"items": [{"type": 1, "name": "Login",
+                        "login": {"uris": "not-a-list"}}]},
+            {"items": [{"type": 3, "name": "Card", "card": ["not-an-object"]}]},
+            {"items": [{"type": 4, "name": "Identity", "identity": "not-an-object"}]},
+            {"items": [{"type": 1, "name": "Login", "fields": "not-a-list",
+                        "login": {}}]},
+            {"folders": "not-a-list", "items": []},
+        )
+        for index, doc in enumerate(malformed):
+            with self.subTest(index=index):
+                with self.assertRaises(VaultError):
+                    read_import_file(self.write("malformed.json", json.dumps(doc)))
 
     def test_encrypted_bitwarden_refused(self):
         with self.assertRaisesRegex(VaultError, "encrypted"):
