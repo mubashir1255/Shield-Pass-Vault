@@ -142,7 +142,10 @@ def _bitwarden_json(text: str) -> ImportResult:
     if data.get("encrypted"):
         raise VaultError("This Bitwarden export is encrypted. In Bitwarden, export again "
                          "and choose the file format \"JSON\" (not \"JSON (Encrypted)\").")
-    folders = {f.get("id"): _s(f.get("name")) for f in data.get("folders") or []
+    raw_folders = data.get("folders") or []
+    if not isinstance(raw_folders, list):
+        raise VaultError("The Bitwarden export has invalid folder data")
+    folders = {f.get("id"): _s(f.get("name")) for f in raw_folders
                if isinstance(f, dict)}
     b = _Builder("Bitwarden (JSON)")
     for item in data["items"]:
@@ -153,30 +156,47 @@ def _bitwarden_json(text: str) -> ImportResult:
         if kind is None:
             b.warnings.append(f"{name or 'An item'}: skipped (type not supported)")
             continue
+        raw_fields = item.get("fields") or []
+        if not isinstance(raw_fields, list):
+            b.warnings.append(f"{name or 'An item'}: skipped (invalid custom fields)")
+            continue
         e = Entry(site=name, type=kind, notes=_raw(item.get("notes")),
                   favorite=bool(item.get("favorite")),
                   folder=folders.get(item.get("folderId"), ""))
-        for f in item.get("fields") or []:
+        for f in raw_fields:
             if isinstance(f, dict) and f.get("type") in _BW_FIELD_TYPES:
                 e.fields.append({"name": _s(f.get("name")), "value": _raw(f.get("value")),
                                  "type": _BW_FIELD_TYPES[f["type"]]})
         if kind == "login":
             login = item.get("login") or {}
+            if not isinstance(login, dict):
+                b.warnings.append(f"{name or 'An item'}: skipped (invalid login data)")
+                continue
+            raw_uris = login.get("uris") or []
+            if not isinstance(raw_uris, list):
+                b.warnings.append(f"{name or 'An item'}: skipped (invalid website list)")
+                continue
             e.username = _s(login.get("username"))
             e.password = _raw(login.get("password"))
             e.totp = _s(login.get("totp"))
-            uris = [_s(u.get("uri")) for u in login.get("uris") or [] if isinstance(u, dict)]
+            uris = [_s(u.get("uri")) for u in raw_uris if isinstance(u, dict)]
             uris = [u for u in uris if u]
             e.url = uris[0] if uris else ""
             for extra in uris[1:]:
                 e.fields.append({"name": "Website", "value": extra, "type": "text"})
         elif kind == "card":
             card = item.get("card") or {}
+            if not isinstance(card, dict):
+                b.warnings.append(f"{name or 'An item'}: skipped (invalid card data)")
+                continue
             e.card = {ours: _s(card.get(theirs)) for theirs, ours in _BW_CARD.items()}
             if e.card["exp_month"].isdigit():
                 e.card["exp_month"] = e.card["exp_month"].zfill(2)
         elif kind == "identity":
             ident = item.get("identity") or {}
+            if not isinstance(ident, dict):
+                b.warnings.append(f"{name or 'An item'}: skipped (invalid identity data)")
+                continue
             e.identity = {ours: _s(ident.get(theirs)) for theirs, ours in _BW_IDENTITY.items()}
             if _s(ident.get("address3")):
                 e.identity["address2"] = ", ".join(
