@@ -76,6 +76,24 @@ def derive_key(password: str, salt: bytes, n: int = SCRYPT_N,
     return kdf.derive(password.encode("utf-8"))
 
 
+def _validated_kdf_params(params: object) -> dict[str, int]:
+    """Validate untrusted scrypt settings before they can consume resources.
+
+    Version 1 vaults and backups use N=2**15, r=8, p=1. A small bounded
+    range permits compatible future cost tuning while limiting memory to
+    64 MiB and keeping CPU work bounded.
+    """
+    if not isinstance(params, dict):
+        raise VaultError("File has invalid key derivation settings")
+    n, r, p = (params.get("n"), params.get("r"), params.get("p"))
+    if any(type(value) is not int for value in (n, r, p)):
+        raise VaultError("File has invalid key derivation settings")
+    if (n < 2 ** 14 or n > 2 ** 16 or n & (n - 1)
+            or r < 1 or r > 8 or p < 1 or p > 2):
+        raise VaultError("File has unsupported key derivation settings")
+    return {"n": n, "r": r, "p": p}
+
+
 def encrypt(key: bytes, plaintext: bytes, aad: bytes) -> tuple[bytes, bytes]:
     """AES-256-GCM encrypt. Returns (nonce, ciphertext+tag)."""
     nonce = os.urandom(NONCE_SIZE)
@@ -655,16 +673,20 @@ class Vault:
         try:
             with open(path, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
+            if not isinstance(data, dict):
+                raise VaultError("Vault file is missing or corrupted: expected a JSON object")
             salt = _b64d(data["salt"])
-            params = data["kdf"]
+            params = _validated_kdf_params(data.get("kdf"))
             nonce = _b64d(data["nonce"])
             ciphertext = _b64d(data["ciphertext"])
-        except (OSError, ValueError, KeyError) as exc:
+        except VaultError:
+            raise
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             raise VaultError(f"Vault file is missing or corrupted: {exc}") from exc
         if data.get("version") != VAULT_VERSION:
             raise VaultError("Unsupported vault version")
 
-        key = derive_key(master_password, salt, params["n"], params["r"], params["p"])
+        key = derive_key(master_password, salt, **params)
         plaintext = decrypt(key, nonce, ciphertext, cls.AAD)
         try:
             entries, folders, settings = _entries_from_plaintext(plaintext)
@@ -1072,21 +1094,18 @@ def read_backup(path: str, password: str) -> list[Entry]:
             raise VaultError("This is not a Shield PassVault backup file")
         if data.get("version") != VAULT_VERSION:
             raise VaultError("Unsupported backup version")
+        if not isinstance(data, dict):
+            raise VaultError("Backup file is missing or corrupted: expected a JSON object")
         salt = _b64d(data["salt"])
-        params = data["kdf"]
-        n, r, p = int(params["n"]), int(params["r"]), int(params["p"])
+        params = _validated_kdf_params(data.get("kdf"))
         nonce = _b64d(data["nonce"])
         ciphertext = _b64d(data["ciphertext"])
     except VaultError:
         raise
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         raise VaultError(f"Backup file is missing or corrupted: {exc}") from exc
-    # Refuse KDF settings far beyond ours: a crafted file could otherwise
-    # make the app use gigabytes of RAM.
-    if not (2 <= n <= 2 ** 20 and 1 <= r <= 16 and 1 <= p <= 4):
-        raise VaultError("Backup file has unsupported key derivation settings")
 
-    key = derive_key(password, salt, n, r, p)
+    key = derive_key(password, salt, **params)
     plaintext = decrypt(key, nonce, ciphertext, BACKUP_AAD)
     try:
         entries, _folders, _settings = _entries_from_plaintext(plaintext)
